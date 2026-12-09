@@ -149,6 +149,14 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
   bool _saving = false;
   bool _loadFailed = false;
 
+  /// 从钉钉返回期间盖上「登录中」蒙版，宜搭页面留在底层但不展示。
+  /// 若希望「点登录即全程蒙版」，把初值改为 true（需另配自动触发授权）。
+  bool _maskVisible = false;
+  bool _timedOut = false;
+  Timer? _pollTimer;
+  int _pollTicks = 0;
+  static const int _pollMaxTicks = 60; // 1s × 60 ≈ 60s 超时
+
   @override
   void initState() {
     super.initState();
@@ -214,13 +222,12 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
     if (_isExternalAppUrl(lower)) {
       debugPrint('拉起外部 App: $url');
       final ok = await _launchExternal(url);
-      if (mounted) {
-        setState(() {
-          _hint = ok
-              ? '已打开钉钉，请在钉钉里确认登录，然后切回本 App；'
-                  '页面会自动完成授权并进入巡检单。'
-              : '未检测到钉钉 App，请改用页面内的扫码登录或账号密码登录。';
-        });
+      if (ok) {
+        // 已交给钉钉：立刻盖上「登录中」蒙版，后续 SSO 回填与 Cookie 提取
+        // 全部在蒙版后面（后台）完成，不再露出宜搭页面。
+        _enterBackgroundLogin();
+      } else if (mounted) {
+        setState(() => _hint = '未检测到钉钉 App，请改用页面内的扫码登录或账号密码登录。');
       }
       // WebView 不自己加载该 scheme，但页面保持存活，继续轮询授权结果。
       return NavigationDecision.prevent;
@@ -266,16 +273,63 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _pollTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
-  /// 从钉钉 App 授权完切回前台时，主动复查一次 Cookie：
-  /// 避免 WebView 在后台被冻结、页面轮询没来得及触发 SSO 回填。
+  /// 从钉钉 App 授权完切回前台时：叫醒被冻结的页面 + 立刻复查 Cookie +
+  /// 重启 1s 轮询，全程保持「登录中」蒙版，不展示宜搭页面。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
+    if (state == AppLifecycleState.resumed && _maskVisible) {
+      unawaited(_wakeUpWebView());
       unawaited(_trySaveCookies());
+      _startPolling(); // 重置计时，避免后台期间把 60s 耗光
+    }
+  }
+
+  void _enterBackgroundLogin() {
+    // _launchExternal 是 await 的，期间用户可能按返回键退出登录页。
+    if (!mounted) return;
+    setState(() {
+      _maskVisible = true;
+      _timedOut = false;
+      _hint = '已打开钉钉，请在钉钉里确认登录…';
+    });
+    _startPolling();
+  }
+
+  void _startPolling() {
+    if (!mounted) return;
+    _pollTimer?.cancel();
+    _pollTicks = 0;
+    _pollTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      _pollTicks++;
+      await _trySaveCookies(); // 蒙版下读 Cookie，成功会自动进入巡检单
+      if (_pollTicks >= _pollMaxTicks && mounted && _maskVisible) {
+        timer.cancel();
+        setState(() => _timedOut = true);
+      }
+    });
+  }
+
+  /// 钉钉登录页依赖 visibilitychange 触发 query_user / confirm_auth 轮询；
+  /// App 切后台时 Android WebView 会被冻结，回前台需手动派发事件把它叫醒。
+  Future<void> _wakeUpWebView() async {
+    final c = _controller;
+    if (c == null) return;
+    try {
+      await c.runJavaScript(
+        "document.dispatchEvent(new Event('visibilitychange'));"
+        "window.dispatchEvent(new Event('focus'));",
+      );
+    } catch (e) {
+      debugPrint('唤醒登录页失败: $e');
     }
   }
 
@@ -286,15 +340,15 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
       final manager = WebViewCookieManager();
       final found = <String, WebViewCookie>{};
       for (final domain in [
-        Uri.parse('https://lixjap.aliwork.com/'),
+        Uri.parse('https://${AppConfig.host}/'),
         Uri.parse('https://aliwork.com/'),
         Uri.parse('https://dingtalk.com/'),
       ]) {
         final cookies = await manager.getCookies(domain: domain);
         for (final c in cookies) {
-          if (AppConfig.wantedCookies.contains(c.name)) {
-            found.putIfAbsent(c.name, () => c);
-          }
+          // 全量保存，不再按白名单截取：宜搭网关还校验 due / tfstk /
+          // tianshu_corp_user / tianshu_app_type 等，缺了会返回 LOGIN FAILED。
+          found.putIfAbsent(c.name, () => c);
         }
       }
       final csrf = found['c_csrf'] ?? found['tianshu_csrf_token'];
@@ -304,9 +358,17 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
         return;
       }
       final prefs = await SharedPreferences.getInstance();
+      // 先清掉上一次登录残留的旧票据，避免新旧 Cookie 混在一条请求里。
+      for (final k in prefs
+          .getKeys()
+          .where((k) => k.startsWith(AppConfig.cookieKeyPrefix))
+          .toList()) {
+        await prefs.remove(k);
+      }
       for (final e in found.entries) {
         await prefs.setString('${AppConfig.cookieKeyPrefix}${e.key}', e.value.value);
       }
+      debugPrint('已保存 ${found.length} 个 Cookie：${found.keys.toList()}');
       if (!mounted) return;
       setState(() => _hint = '登录成功，正在进入巡检单…');
       await Future.delayed(const Duration(milliseconds: 400));
@@ -323,46 +385,124 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final controller = _controller;
     return Scaffold(
-      appBar: AppBar(
-        leading: IconButton(
-          icon: const Icon(Icons.arrow_back),
-          onPressed: widget.onBack,
-        ),
-        title: const Text('登录宜搭'),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.refresh),
-            onPressed: () => controller?.reload(),
-          ),
-        ],
-      ),
+      appBar: _maskVisible
+          ? null
+          : AppBar(
+              leading: IconButton(
+                icon: const Icon(Icons.arrow_back),
+                onPressed: widget.onBack,
+              ),
+              title: const Text('登录宜搭'),
+              actions: [
+                IconButton(
+                  icon: const Icon(Icons.refresh),
+                  onPressed: () => controller?.reload(),
+                ),
+              ],
+            ),
       body: Column(
         children: [
-          Container(
-            width: double.infinity,
-            color: _loadFailed ? const Color(0xFFFFF1F0) : const Color(0xFFE6F4FF),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            child: Row(
+          // 只在「可见登录阶段」显示顶部提示条，不遮挡页面内容。
+          if (!_maskVisible)
+            Container(
+              width: double.infinity,
+              color: _loadFailed ? const Color(0xFFFFF1F0) : const Color(0xFFE6F4FF),
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(child: Text(_hint, style: const TextStyle(fontSize: 13))),
+                  if (_loadFailed)
+                    TextButton(
+                      onPressed: () =>
+                          _controller?.loadRequest(Uri.parse(AppConfig.loginUrl)),
+                      child: const Text('重新加载'),
+                    ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: Stack(
               children: [
-                Expanded(child: Text(_hint, style: const TextStyle(fontSize: 13))),
-                if (_loadFailed)
-                  TextButton(
-                    onPressed: () =>
-                        _controller?.loadRequest(Uri.parse(AppConfig.loginUrl)),
-                    child: const Text('重新加载'),
+                // ① 底层：WebView 必须真实渲染且尺寸非 0，否则 Android 会冻结页面 JS，
+                //    钉钉确认后的 SSO 回调不会发生，Cookie 也就种不下来。
+                //    禁止换成 Offstage / Visibility(visible:false) / Opacity(0) / 1×1。
+                Positioned.fill(
+                  child: Padding(
+                    // Android 15+ 强制 edge-to-edge：把 WebView 视口整体上移，
+                    // 避免钉钉弹窗底部「打开」按钮被系统三键导航键盖住。
+                    padding: EdgeInsets.only(
+                      bottom: MediaQuery.of(context).viewPadding.bottom,
+                    ),
+                    child: controller == null
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Text(_hint, textAlign: TextAlign.center),
+                            ),
+                          )
+                        : WebViewWidget(controller: controller),
+                  ),
+                ),
+
+                // ② 从钉钉返回后：完全不透明蒙版盖满全屏，并拦截触摸。
+                if (_maskVisible)
+                  Positioned.fill(
+                    child: AbsorbPointer(
+                      child: Container(
+                        color: Theme.of(context).scaffoldBackgroundColor,
+                        alignment: Alignment.center,
+                        child: _timedOut ? _buildTimeout() : _buildLoading(),
+                      ),
+                    ),
                   ),
               ],
             ),
-          ),
-          Expanded(
-            child: controller == null
-                ? Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_hint, textAlign: TextAlign.center)))
-                : SafeArea(top: false, child: WebViewWidget(controller: controller)),
           ),
         ],
       ),
     );
   }
+
+  Widget _buildLoading() => const Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          CircularProgressIndicator(),
+          SizedBox(height: 20),
+          Text('登录中', style: TextStyle(fontSize: 16, color: Colors.black87)),
+        ],
+      );
+
+  Widget _buildTimeout() => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.error_outline, size: 40, color: Colors.orange),
+          const SizedBox(height: 12),
+          const Text('登录超时或未获取到登录态', style: TextStyle(fontSize: 16)),
+          const SizedBox(height: 8),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Text(_hint, textAlign: TextAlign.center,
+                style: const TextStyle(fontSize: 12, color: Colors.grey)),
+          ),
+          const SizedBox(height: 20),
+          FilledButton(
+            onPressed: () {
+              setState(() => _timedOut = false);
+              _controller?.reload();
+              _startPolling();
+            },
+            child: const Text('重新加载'),
+          ),
+          TextButton(
+            onPressed: () => setState(() {
+              _pollTimer?.cancel();
+              _timedOut = false;
+              _maskVisible = false;
+            }),
+            child: const Text('显示登录页（扫码 / 账号密码）'),
+          ),
+        ],
+      );
 }
 
 /// 主巡检单页面。
@@ -375,14 +515,20 @@ class InspectionPage extends StatefulWidget {
 
 class _InspectionPageState extends State<InspectionPage> {
   late final YidaApi _api;
+  bool _apiReady = false; // _initApi 是异步的，防止选承包商时 _api 还没初始化
   String? _error;
 
   // 顶部字段
   final TextEditingController _taskNoController = TextEditingController();
-  String _contractor = '创世纪';
+  String? _contractor; // 默认不选择承包商
   String? _selectedForm;
   String _cycle = '--';
   String _dateRange = '--';
+
+  // 巡检表单下拉框：配置表动态查询结果
+  // null = 还没查到 / 查询失败 → 回退 AppConfig 里的离线兜底清单
+  List<String>? _loadedFormOptions;
+  bool _loadingForms = false;
 
   // 未完成巡检单列表
   List<XjStatus> _unfinished = [];
@@ -411,6 +557,7 @@ class _InspectionPageState extends State<InspectionPage> {
     try {
       final prefs = await SharedPreferences.getInstance();
       _api = YidaApi(prefs)..init();
+      _apiReady = true;
       _taskNoController.text = _generateTaskNo();
     } catch (e) {
       setState(() => _error = e.toString());
@@ -440,16 +587,99 @@ class _InspectionPageState extends State<InspectionPage> {
     super.dispose();
   }
 
+  /// 下拉框选项：优先用配置表动态查询结果，查询中/失败时回退离线清单。
+  List<String> get _formOptions => _loadedFormOptions ??
+      (_contractor == null
+          ? const <String>[]
+          : (AppConfig.formNamesByContractor[_contractor] ?? const <String>[]));
+
+  /// 承包商变化：清空巡检表单下拉框与已完成的选择结果，
+  /// 然后动态查询配置表填充下拉框，并刷新未完成列表。
+  void _onContractorChanged(String cbs) {
+    for (final ctrl in _valueControllers.values) {
+      ctrl.dispose();
+    }
+    for (final ctrl in _remarkControllers.values) {
+      ctrl.dispose();
+    }
+    _valueControllers.clear();
+    _remarkControllers.clear();
+    _results.clear();
+    setState(() {
+      _contractor = cbs;
+      _selectedForm = null; // 对应宜搭 setValue([])
+      _selectedStatusId = null;
+      _loadedFormOptions = null; // 丢弃上一个承包商的查询结果
+      _loadingForms = true;
+      _unfinished = [];
+      _allItems = [];
+      _visibleItems = [];
+      _cycle = '--';
+      _dateRange = '--';
+    });
+    unawaited(_loadFormOptions(cbs));
+    unawaited(_refreshStatus());
+  }
+
+  /// 点击承包商后：查询配置表中 contractorField == 所选承包商的记录，
+  /// 取出巡检表单名写入下拉框。
+  Future<void> _loadFormOptions(String cbs) async {
+    // _initApi 是异步的，用户可能进页面立刻就点了承包商。
+    if (!_apiReady) {
+      await Future.delayed(const Duration(milliseconds: 300));
+      if (!_apiReady) {
+        if (mounted) setState(() => _loadingForms = false);
+        return;
+      }
+    }
+    try {
+      final rows = await _api.fetchFormConfigByContractor(cbs);
+      final names = <String>[];
+      final seen = <String>{};
+      for (final fd in rows) {
+        final n = YidaApi.formNameOf(fd);
+        if (n != null && seen.add(n)) names.add(n);
+      }
+      // 快速连续切换承包商时，丢弃已经过期的结果。
+      if (!mounted || _contractor != cbs) return;
+      setState(() {
+        _loadedFormOptions = names.isEmpty ? null : names; // 空结果回退离线清单
+        _loadingForms = false;
+      });
+      debugPrint('配置表[$cbs] 命中 ${rows.length} 条，下拉框 ${names.length} 项');
+      if (rows.isNotEmpty) {
+        debugPrint('配置表首条字段：${rows.first.keys.toList()}');
+      }
+      if (names.isEmpty) {
+        _showMsg('未查到该承包商的巡检表单配置，已显示离线清单');
+      }
+    } catch (e) {
+      debugPrint('查询巡检表单配置失败：$e');
+      if (!mounted) return;
+      setState(() => _loadingForms = false);
+      _showMsg('查询巡检表单配置失败：$e（已显示离线清单）');
+    }
+  }
+
   /// 刷新：拉取状态表 → 筛选当前承包商/未完成/当日 → 填充列表。
   Future<void> _refreshStatus() async {
     if (_error != null) return;
+    if (!_apiReady) {
+      _showMsg('正在初始化，请稍后重试');
+      return;
+    }
+    if (_contractor == null) {
+      _showMsg('请先选择承包商');
+      return;
+    }
     setState(() => _loadingStatus = true);
     try {
       final all = await _api.fetchAllStatus();
       final now = DateTime.now();
       final todayStart = DateTime(now.year, now.month, now.day).millisecondsSinceEpoch;
+      final cbs = _contractor;
       final list = all.where((s) {
-        if (s.contractor != _contractor) return false;
+        if (s.contractor != cbs) return false;
         if (s.status != '未完成') return false;
         if (s.startTs == 0 || s.endTs == 0) return false;
         final endOfDay = DateTime.fromMillisecondsSinceEpoch(s.endTs);
@@ -536,7 +766,11 @@ class _InspectionPageState extends State<InspectionPage> {
       _showMsg('请先选择一条巡检表单');
       return;
     }
-    final s = _unfinished.firstWhere((x) => x.formInstId == _selectedStatusId);
+    final s = _unfinished.where((x) => x.formInstId == _selectedStatusId).firstOrNull;
+    if (s == null) {
+      _showMsg('巡检任务已失效，请刷新后重新选择');
+      return;
+    }
     setState(() => _submitting = true);
     try {
       for (var i = 0; i < _allItems.length; i++) {
@@ -624,8 +858,10 @@ class _InspectionPageState extends State<InspectionPage> {
               runSpacing: 0,
               children: AppConfig.contractors.map((c) => ChoiceChip(
                 label: Text(c),
-                selected: _contractor == c,
-                onSelected: (_) => setState(() => _contractor = c),
+                selected: _contractor == c, // 默认 null → 一个都不选中
+                onSelected: (sel) {
+                  if (sel) _onContractorChanged(c);
+                },
               )).toList(),
             ),
             const SizedBox(height: 16),
@@ -642,15 +878,45 @@ class _InspectionPageState extends State<InspectionPage> {
 
             _label('巡检表单选择', required: true),
             DropdownButtonFormField<String>(
+              // 换承包商时强制重建，确保清空旧选中态（对应宜搭 setValue([])）。
+              key: ValueKey(_contractor ?? 'none'),
               initialValue: _selectedForm,
-              decoration: _decoration('请选择'),
-              items: _unfinished.map((s) => DropdownMenuItem(
-                value: s.formName,
-                child: Text(s.formName, overflow: TextOverflow.ellipsis),
+              decoration: _decoration(_contractor == null
+                  ? '请先选择承包商'
+                  : (_loadingForms ? '正在查询巡检表单…' : '请选择')),
+              // 数据源 = 配置表按承包商查询的结果（失败/为空回退离线清单）。
+              items: _formOptions.map((v) => DropdownMenuItem(
+                value: v,
+                child: Text(v, overflow: TextOverflow.ellipsis),
               )).toList(),
               onChanged: (v) {
+                if (v == null) return;
                 final s = _unfinished.where((x) => x.formName == v).firstOrNull;
-                if (s != null) _pickStatus(s);
+                setState(() {
+                  _selectedForm = v;
+                  _selectedStatusId = s?.formInstId;
+                });
+                if (s != null) {
+                  unawaited(_pickStatus(s));
+                } else {
+                  // 清单里的表单不一定有「未完成」任务，先清空点检项避免串数据。
+                  for (final ctrl in _valueControllers.values) {
+                    ctrl.dispose();
+                  }
+                  for (final ctrl in _remarkControllers.values) {
+                    ctrl.dispose();
+                  }
+                  _valueControllers.clear();
+                  _remarkControllers.clear();
+                  _results.clear();
+                  setState(() {
+                    _allItems = [];
+                    _visibleItems = [];
+                    _cycle = '--';
+                    _dateRange = '--';
+                  });
+                  _showMsg('该表单暂无未完成的巡检任务，请先点击刷新');
+                }
               },
             ),
             const SizedBox(height: 12),

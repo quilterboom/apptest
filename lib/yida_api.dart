@@ -97,9 +97,14 @@ class YidaApi {
   /// 从本地 Cookie 初始化。缺少关键 Cookie 时抛异常（需重新登录）。
   void init() {
     final jar = <String, String>{};
-    for (final name in AppConfig.wantedCookies) {
-      final value = _prefs.getString('${AppConfig.cookieKeyPrefix}$name');
-      if (value != null && value.isNotEmpty) jar[name] = value;
+    // 全量读取：登录时从 WebView 存下什么就发什么，不再按白名单挑。
+    for (final key in _prefs.getKeys()) {
+      if (!key.startsWith(AppConfig.cookieKeyPrefix)) continue;
+      final name = key.substring(AppConfig.cookieKeyPrefix.length);
+      final value = _prefs.getString(key);
+      if (name.isNotEmpty && value != null && value.isNotEmpty) {
+        jar[name] = value;
+      }
     }
     final csrf = jar['c_csrf'] ?? jar['tianshu_csrf_token'];
     if (csrf == null || csrf.isEmpty) {
@@ -113,11 +118,28 @@ class YidaApi {
     _cookieHeader = jar.entries
         .map((e) => '${e.key}=${e.value}')
         .join('; ');
+
+    // 诊断日志：只打印字段名，绝不打印票据值。
+    print('[YidaApi] 实际发送 ${jar.length} 个 Cookie：${jar.keys.toList()}');
+    final missing = AppConfig.wantedCookies.difference(jar.keys.toSet());
+    if (missing.isNotEmpty) print('[YidaApi] 参考清单缺项：$missing');
+    final risk = const {'due', 'tfstk', 'tianshu_corp_user', 'tianshu_app_type'}
+        .difference(jar.keys.toSet());
+    if (risk.isNotEmpty) {
+      print('[YidaApi] 警告：缺少 $risk，若接口仍 LOGIN FAILED 请退出后重新登录');
+    }
   }
 
+  /// 请求头对齐抓包中成功的浏览器请求（bx-v / x-requested-with 等）。
   Map<String, String> get _headers => {
         'Cookie': _cookieHeader,
         'Content-Type': 'application/x-www-form-urlencoded',
+        'Accept': 'application/json, text/json',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        'bx-v': '2.5.11',
+        'x-requested-with': 'XMLHttpRequest',
+        // 保留 Android UA：Cookie 本身是 Android WebView 登录拿到的。
+        // 若网关仍判 LOGIN FAILED，可改成抓包里的桌面 UA 再试。
         'User-Agent':
             'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
         'Referer': AppConfig.apiReferer,
@@ -209,6 +231,64 @@ class YidaApi {
       }
     }
     return out;
+  }
+
+  /// 按承包商查询「承包商 → 巡检表单」配置表的明细记录。
+  /// 走 searchFormDatas.json，searchFieldJson 里用 contractorField 精确过滤。
+  Future<List<Map<String, dynamic>>> fetchFormConfigByContractor(
+      String contractor) async {
+    final search = jsonEncode({AppConfig.contractorField: contractor});
+    final rows = <Map<String, dynamic>>[];
+    var page = 1;
+    var pages = 1;
+    while (page <= pages) {
+      final json = await _get('searchFormDatas.json', {
+        'formUuid': AppConfig.formConfigFormUuid,
+        'currentPage': '$page',
+        'pageSize': '${AppConfig.pageSize}',
+        'searchFieldJson': search,
+      });
+      if (page == 1) {
+        final content = json['content'];
+        final total = int.tryParse(
+                (content is Map ? content['totalCount'] : 0).toString()) ??
+            0;
+        pages = (total / AppConfig.pageSize).ceil();
+        if (pages < 1) pages = 1;
+      }
+      rows.addAll(_dataList(json));
+      page++;
+    }
+    return rows
+        .map((r) => (r['formData'] is Map)
+            ? Map<String, dynamic>.from(r['formData'] as Map)
+            : <String, dynamic>{})
+        .toList();
+  }
+
+  /// 从配置表一条记录里取出要写入下拉框的巡检表单名。
+  static String? formNameOf(Map<String, dynamic> fd) {
+    String? pick(String key) {
+      final v = fd[key];
+      if (v == null) return null;
+      final s = v.toString().trim();
+      return s.isEmpty ? null : s;
+    }
+
+    // 已确认字段名：textField_mxfs3vhs 直接取值；该条为空时才走下面的兜底。
+    if (AppConfig.formNameField.isNotEmpty) {
+      final configured = pick(AppConfig.formNameField);
+      if (configured != null) return configured;
+    }
+    final known = pick('selectField_mswuggd8');
+    if (known != null) return known;
+    for (final e in fd.entries) {
+      if (e.key == AppConfig.contractorField) continue;
+      if (e.value is! String) continue;
+      final s = e.value.toString().trim();
+      if (s.isNotEmpty && s.contains('【')) return s;
+    }
+    return null;
   }
 
   /// 查询原始表（点检标准定义）总数。
