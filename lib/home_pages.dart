@@ -1,9 +1,5 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart' show debugPrint;
-import 'package:flutter/rendering.dart'
-    show SliverGridDelegateWithFixedCrossAxisCount;
-import 'dart:ui' show Offset;
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -247,7 +243,7 @@ class _ContractorHomePageState extends State<ContractorHomePage> {
         crossAxisCount: 2,
         crossAxisSpacing: 12,
         mainAxisSpacing: 12,
-        mainAxisExtent: 126,
+        mainAxisExtent: 134,
       ),
       itemBuilder: (context, i) => _buildCard(_contractors[i], i),
     );
@@ -279,6 +275,7 @@ class _ContractorHomePageState extends State<ContractorHomePage> {
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
                 Row(
                   children: [
@@ -301,10 +298,15 @@ class _ContractorHomePageState extends State<ContractorHomePage> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                        fontSize: 15, fontWeight: FontWeight.w600)),
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        height: 1.2)),
                 const SizedBox(height: 4),
                 Text(_fallback ? '离线清单 · 查看计划' : '查看年度巡检计划',
-                    style: const TextStyle(fontSize: 11, color: _kTextSub)),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        fontSize: 11, color: _kTextSub, height: 1.2)),
               ],
             ),
           ),
@@ -324,7 +326,7 @@ class PlanPage extends StatefulWidget {
   State<PlanPage> createState() => _PlanPageState();
 }
 
-class _PlanPageState extends State<PlanPage> {
+class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
   bool _loading = true;
   String? _error;
   List<PlanRow> _plans = [];
@@ -337,7 +339,22 @@ class _PlanPageState extends State<PlanPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  /// 从后台 / 其它页面切回本页时强制重新拉数据，保证状态实时。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      unawaited(_load());
+    }
   }
 
   Future<void> _load() async {
@@ -544,6 +561,77 @@ class _PlanPageState extends State<PlanPage> {
         ),
       );
 
+  /// 非本期巡检：弹窗提示已过期，不进入录入页。
+  void _showExpired(PlanRow row) {
+    final now = DateTime.now();
+    final isFuture = now.isBefore(row.range.start);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: Row(
+          children: [
+            Icon(Icons.event_busy, color: _kTodo, size: 22),
+            const SizedBox(width: 8),
+            const Text('巡检已过期', style: TextStyle(fontSize: 17)),
+          ],
+        ),
+        content: Text(
+          isFuture
+              ? '该巡检周期为 ${row.range.display}，尚未开始，暂不可查看。'
+              : '该巡检周期 ${row.range.display} 已结束，巡检已过期，不可查看。',
+          style: const TextStyle(fontSize: 13, color: _kTextSub, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 本期已完成的巡检：提示不可查看/重复录入。
+  void _showCompleted(PlanRow row) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        title: Row(
+          children: [
+            Icon(Icons.check_circle_outline, color: _kDone, size: 22),
+            const SizedBox(width: 8),
+            const Text('本期巡检已完成', style: TextStyle(fontSize: 17)),
+          ],
+        ),
+        content: Text(
+          '该巡检周期 ${row.range.display} 的巡检已完成，不可查看或重复录入。',
+          style: const TextStyle(fontSize: 13, color: _kTextSub, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 本期巡检：进入录入页，返回后强制重拉保证状态实时。
+  Future<void> _openInspection(PlanRow row) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => InspectionPage(
+          contractor: widget.contractor,
+          plan: row,
+        ),
+      ),
+    );
+    if (mounted) unawaited(_load());
+  }
+
   Widget _buildPlanCard(PlanRow row) {
     final color = row.isDone ? _kDone : _kTodo;
     return Container(
@@ -564,14 +652,19 @@ class _PlanPageState extends State<PlanPage> {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(14),
-          onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => InspectionPage(
-                contractor: widget.contractor,
-                plan: row,
-              ),
-            ),
-          ),
+          onTap: () {
+            // 非本期巡检不允许查看/录入，直接提示已过期。
+            if (!row.isCurrent) {
+              _showExpired(row);
+              return;
+            }
+            // 本期已完成也不允许查看/重复录入。
+            if (row.isDone) {
+              _showCompleted(row);
+              return;
+            }
+            unawaited(_openInspection(row));
+          },
           child: Padding(
             padding: const EdgeInsets.fromLTRB(0, 14, 14, 14),
             child: Row(
@@ -728,6 +821,7 @@ class _InspectionPageState extends State<InspectionPage> {
   final TextEditingController _searchController = TextEditingController();
   final TextEditingController _summaryController = TextEditingController();
 
+  YidaUser? _currentUser;
   List<XjItem> _allItems = [];
   List<XjItem> _visibleItems = [];
   final Map<int, String> _results = {};
@@ -777,6 +871,13 @@ class _InspectionPageState extends State<InspectionPage> {
     try {
       final prefs = await SharedPreferences.getInstance();
       _api = YidaApi(prefs)..init();
+      // 当前登录用户（姓名/工号）——失败不影响点检项加载。
+      try {
+        final u = await _api!.fetchCurrentUser();
+        if (mounted) setState(() => _currentUser = u);
+      } catch (e) {
+        debugPrint('获取当前用户失败: $e');
+      }
       await _loadItems();
     } catch (e) {
       if (mounted) setState(() => _error = e.toString());
@@ -803,12 +904,22 @@ class _InspectionPageState extends State<InspectionPage> {
     if (mounted) setState(() => _loadingItems = true);
     try {
       final parts = YidaApi.splitFormName(widget.plan.formName);
+      // 原始表：{textField_14hpgba: 巡检单名(不含括号), textField_wvarbz4: 电站}
       final raw = await api.fetchRawItems(
         baseName: parts.baseName,
         station: parts.powerStation,
       );
+      // 临时表 selectField_msps6l9b = 巡检单名称【电站】【周期】（用户抓包确认）。
+      // 显式用同一套拆分结果构造，保证精确；同时保留不带后缀的名字作兜底，
+      // 兼容个别历史行只存了「巡检单名称【电站】」。
+      final cycle = PlanCalendar.normalizeCycle(widget.plan.cycle);
+      final fullFormName =
+          '${parts.baseName}【${parts.powerStation}】【$cycle】';
+      final variants = <String>{widget.plan.formName};
+      debugPrint('[Inspection] 临时表表单名=$fullFormName，兜底候选=$variants');
       final temp = await api.fetchTempItems(
-        fullFormName: widget.plan.formName,
+        fullFormName: fullFormName,
+        formNameVariants: variants.toList(),
         contractor: widget.contractor,
         startTs: _startTs,
         endTs: _endTs,
@@ -844,11 +955,28 @@ class _InspectionPageState extends State<InspectionPage> {
   }
 
   void _onSearch(String keyword) {
-    final key = keyword.trim();
+    // 大小写不敏感 + 多字段模糊匹配（位置/描述/标准/系统/方式/结果/值/备注）。
+    final key = keyword.trim().toLowerCase();
     setState(() {
       _visibleItems = key.isEmpty
           ? _allItems
-          : _allItems.where((it) => it.seqText.contains(key)).toList();
+          : _allItems.where((it) {
+              final fields = [
+                it.seqText,
+                it.location,
+                it.description,
+                it.standard,
+                it.system,
+                it.method,
+                it.result,
+                it.value,
+                it.remark,
+                it.person,
+                it.personNo,
+                it.inspectTime,
+              ];
+              return fields.any((f) => f.toLowerCase().contains(key));
+            }).toList();
     });
   }
 
@@ -916,6 +1044,12 @@ class _InspectionPageState extends State<InspectionPage> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             _buildInfoCard(plan),
+            if (_currentUser != null &&
+                (_currentUser!.name.isNotEmpty ||
+                    _currentUser!.workNo.isNotEmpty)) ...[
+              const SizedBox(height: 10),
+              _buildCurrentUserCard(_currentUser!),
+            ],
             if (_error != null) ...[
               const SizedBox(height: 12),
               Container(
@@ -931,6 +1065,8 @@ class _InspectionPageState extends State<InspectionPage> {
               ),
             ],
             const SizedBox(height: 18),
+            _buildItemStats(),
+            const SizedBox(height: 16),
             _label('搜索巡检点'),
             TextField(
               controller: _searchController,
@@ -1029,6 +1165,39 @@ class _InspectionPageState extends State<InspectionPage> {
         ),
       );
 
+  /// 当前登录人（宜搭 window.loginUser 解析），供点检人/工号自动带入参考。
+  Widget _buildCurrentUserCard(YidaUser u) {
+    final parts = <String>[];
+    if (u.name.isNotEmpty) parts.add(u.name);
+    if (u.workNo.isNotEmpty) parts.add('工号 ${u.workNo}');
+    if (u.dept.isNotEmpty) parts.add(u.dept);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFE6F4FF),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: const Color(0xFF91C5FF)),
+      ),
+      child: Row(
+        children: [
+          const Icon(Icons.person_outline,
+              size: 18, color: Color(0xFF1677FF)),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '当前点检人：${parts.join(' · ')}',
+              style: const TextStyle(
+                  fontSize: 12.5,
+                  color: Color(0xFF0958D9),
+                  fontWeight: FontWeight.w500),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _infoRow(String k, String v) => Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: Row(
@@ -1046,6 +1215,53 @@ class _InspectionPageState extends State<InspectionPage> {
                     maxLines: 3)),
           ],
         ),
+      );
+
+  /// 点检项统计：巡检数 / 已完成数 / 未完成数。
+  /// 对齐宜搭 DoAndNodo(datas)：逐行看 radioField_mspsk6g5，
+  /// 有值=已完成；undefined/null/''=未完成（XjItem.completed 已按此实现）。
+  Widget _buildItemStats() {
+    final total = _allItems.length;
+    final done = _allItems.where((it) => it.completed).length;
+    final todo = total - done;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _kLine),
+      ),
+      child: Row(
+        children: [
+          _itemStatTile('巡检数', total, _kPrimary),
+          _itemStatDivider(),
+          _itemStatTile('已完成', done, _kDone),
+          _itemStatDivider(),
+          _itemStatTile('未完成', todo, _kTodo),
+        ],
+      ),
+    );
+  }
+
+  Widget _itemStatTile(String label, int count, Color color) => Expanded(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('$count',
+                style: TextStyle(
+                    fontSize: 20, fontWeight: FontWeight.bold, color: color)),
+            const SizedBox(height: 2),
+            Text(label,
+                style: const TextStyle(fontSize: 12, color: _kTextSub)),
+          ],
+        ),
+      );
+
+  Widget _itemStatDivider() => Container(
+        width: 1,
+        height: 30,
+        color: _kLine,
       );
 
   Widget _label(String text) => Padding(
@@ -1104,12 +1320,62 @@ class _InspectionPageState extends State<InspectionPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('${idx + 1}. ${it.location}  ${it.description}',
-                    style: const TextStyle(
-                        fontSize: 13, fontWeight: FontWeight.w500)),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text('${idx + 1}. ${it.location}  ${it.description}',
+                          style: const TextStyle(
+                              fontSize: 13, fontWeight: FontWeight.w500)),
+                    ),
+                    if (it.isInspected)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: _kDone.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text('已点检',
+                            style: TextStyle(
+                                fontSize: 10,
+                                color: _kDone,
+                                fontWeight: FontWeight.w600)),
+                      ),
+                  ],
+                ),
                 const SizedBox(height: 4),
                 Text('标准：${it.standard}   系统：${it.system}   方式：${it.method}',
                     style: const TextStyle(fontSize: 12, color: _kTextSub)),
+                if (it.isInspected) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 8, vertical: 7),
+                    decoration: BoxDecoration(
+                      color: _kDone.withValues(alpha: 0.06),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (it.person.isNotEmpty)
+                          Text('点检人：${it.person}',
+                              style: const TextStyle(
+                                  fontSize: 11.5, color: Color(0xFF389E0D))),
+                        if (it.personNo.isNotEmpty)
+                          Text('点检人工号：${it.personNo}',
+                              style: const TextStyle(
+                                  fontSize: 11.5, color: Color(0xFF389E0D))),
+                        if (it.inspectTime.isNotEmpty)
+                          Text('点检时间：${it.inspectTime}',
+                              style: const TextStyle(
+                                  fontSize: 11.5, color: Color(0xFF389E0D))),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 4,

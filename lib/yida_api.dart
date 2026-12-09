@@ -126,6 +126,37 @@ class XjItem {
   String get value => (data['textField_msvihlaq'] ?? '').toString();
   String get remark => (data['textField_msvihlar'] ?? '').toString();
   String get person => (data['textField_mtjf0rx4'] ?? '').toString();
+  String get personNo => (data['textField_mwkhh7p2'] ?? '').toString();
+  String get inspectTime => (data['textField_mtjgbumb'] ?? '').toString();
+
+  /// 是否已点检：临时表里存在有效结果。
+  bool get isInspected =>
+      result.isNotEmpty ||
+      person.isNotEmpty ||
+      inspectTime.isNotEmpty;
+
+  /// 完成判定（对齐宜搭 DoAndNodo：radioField_mspsk6g5 有值 = 已完成）。
+  /// ⚠️ 实测临时表历史数据的 radioField_mspsk6g5 全为 null，但记录里有
+  /// 点检结果/点检人/点检时间（确属已点检）。若严格只看该字段会得到已完成 0，
+  /// 与宜搭不符。故采用「字段优先 + 结果/人/时间兜底」：
+  /// mspsk6g5 有值 OR 结果/点检人/点检时间任一非空 = 已完成。
+  bool get completed =>
+      yidaText(data['radioField_mspsk6g5']).isNotEmpty || isInspected;
+}
+
+/// 当前登录用户（来自宜搭页面内嵌的 window.loginUser）。
+class YidaUser {
+  final String name; // userName / loginUserName
+  final String workNo; // businessWorkNo / userId（工号）
+  final String dept; // deptName
+
+  const YidaUser({
+    required this.name,
+    required this.workNo,
+    required this.dept,
+  });
+
+  bool get isValid => name.isNotEmpty || workNo.isNotEmpty;
 }
 
 /// 宜搭接口异常。
@@ -180,6 +211,51 @@ class YidaApi {
     }
   }
 
+  /// 从宜搭页面内嵌的 window.loginUser 解析当前登录用户（姓名/工号/部门）。
+  /// 带登录 Cookie GET 页面 HTML，正则提取，不依赖任何用户信息接口。
+  Future<YidaUser> fetchCurrentUser() async {
+    final headers = Map<String, String>.from(_headers)
+      ..['Accept'] = 'text/html,application/xhtml+xml';
+    final resp = await http.get(
+      Uri.parse(AppConfig.userInfoPageUrl),
+      headers: headers,
+    );
+    final html = resp.body;
+
+    String pick(String field) {
+      // 匹配形如  userName : "刘宇鹏"  或  userName:"刘宇鹏"
+      final re = RegExp(
+        '''$field\\s*:\\s*["']([^"']*)["']''',
+      );
+      final m = re.firstMatch(html);
+      return m?.group(1)?.trim() ?? '';
+    }
+
+    var name = pick('userName');
+    if (name.isEmpty) name = pick('loginUserName');
+    var workNo = pick('businessWorkNo');
+    if (workNo.isEmpty) workNo = pick('userId');
+    if (workNo.isEmpty) workNo = pick('loginUserId');
+    final dept = pick('deptName');
+
+    // 兜底：cookie 里的 tianshu_corp_user 形如 corpid_P297106。
+    if (workNo.isEmpty) {
+      final jarWorkNo = _cookieWorkNo();
+      if (jarWorkNo.isNotEmpty) workNo = jarWorkNo;
+    }
+
+    debugPrint('[YidaApi] 当前用户: name=$name workNo=$workNo dept=$dept');
+    return YidaUser(name: name, workNo: workNo, dept: dept);
+  }
+
+  /// 从 Cookie tianshu_corp_user 里取工号（corpid_工号）。
+  String _cookieWorkNo() {
+    final m = RegExp(r'tianshu_corp_user=([^;]+)').firstMatch(_cookieHeader);
+    final v = m?.group(1) ?? '';
+    final i = v.lastIndexOf('_');
+    return i >= 0 && i < v.length - 1 ? v.substring(i + 1) : '';
+  }
+
   /// 请求头对齐抓包中成功的浏览器请求（bx-v / x-requested-with 等）。
   Map<String, String> get _headers => {
         'Cookie': _cookieHeader,
@@ -188,6 +264,10 @@ class YidaApi {
         'Accept-Language': 'zh-CN,zh;q=0.9',
         'bx-v': '2.5.11',
         'x-requested-with': 'XMLHttpRequest',
+        // 巡检数据要求实时：禁用 HTTP / 网关 / 代理层缓存。
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        'Pragma': 'no-cache',
+        'Expires': '0',
         // 保留 Android UA：Cookie 本身是 Android WebView 登录拿到的。
         // 若网关仍判 LOGIN FAILED，可改成抓包里的桌面 UA 再试。
         'User-Agent':
@@ -433,16 +513,24 @@ class YidaApi {
     final s = _ymd(start);
     final e = _ymd(end);
     final c = PlanCalendar.normalizeCycle(cycle);
+    final cf = PlanCalendar.normalizeFormName(formName);
+    // 精确匹配优先；没有精确命中时再用「剥掉末尾周期后缀」的宽松匹配兜底。
+    // 状态表里同一个巡检单，有的周被录成「…【三电站通用】」，
+    // 有的周被录成「…【三电站通用】【周】」，全等比对会漏掉后者。
+    XjStatus? loose;
     for (final st in statusList) {
       if (st.contractor.trim() != contractor.trim()) continue;
-      if (st.formName.trim() != formName.trim()) continue;
+      final sf = st.formName.trim();
+      final exact = sf == formName.trim();
+      if (!exact && PlanCalendar.normalizeFormName(sf) != cf) continue;
       if (PlanCalendar.normalizeCycle(st.cycle) != c) continue;
       if (st.startTs == 0 || st.endTs == 0) continue;
       if (_ymd(DateTime.fromMillisecondsSinceEpoch(st.startTs)) != s) continue;
       if (_ymd(DateTime.fromMillisecondsSinceEpoch(st.endTs)) != e) continue;
-      return st;
+      if (exact) return st;
+      loose ??= st;
     }
-    return null;
+    return loose;
   }
 
   /// 只要状态值时的快捷方法。
@@ -481,6 +569,7 @@ class YidaApi {
   }
 
   /// 查询原始表（点检标准定义）总数。
+  /// 仅作诊断用；分页拉取已改用带满页兜底的 _fetchAllRows。
   Future<int> rawCount({required String baseName, required String station}) async {
     final json = await _get('searchFormDataIds.json', {
       'formUuid': AppConfig.rawFormUuid,
@@ -493,30 +582,23 @@ class YidaApi {
     return (content is Map ? (content['totalCount'] ?? 0) : 0) as int;
   }
 
-  /// 分页拉取原始表点检项。
+  /// 分页拉取原始表点检项（对应 JS 的 getxjdata 全量循环）。
+  /// 改用 _fetchAllRows：count 接口返回偏小时，只要本页满页就继续拉下一页。
   Future<List<XjItem>> fetchRawItems({
     required String baseName,
     required String station,
   }) async {
-    final total = await rawCount(baseName: baseName, station: station);
-    final pages = (total / AppConfig.pageSize).ceil();
-    final out = <XjItem>[];
-    for (var page = 1; page <= pages; page++) {
-      final json = await _get('searchFormDatas.json', {
-        'formUuid': AppConfig.rawFormUuid,
-        'currentPage': '$page',
-        'pageSize': '${AppConfig.pageSize}',
-        'searchFieldJson': jsonEncode({
-          'textField_14hpgba': baseName,
-          'textField_wvarbz4': station,
-        }),
-      });
-      out.addAll(_dataList(json).map(_toXjItem));
-    }
+    final rows = await _fetchAllRows(AppConfig.rawFormUuid, {
+      'textField_14hpgba': baseName,
+      'textField_wvarbz4': station,
+    });
+    final out = rows.map(_toXjItem).toList(growable: false);
+    debugPrint('[YidaApi] 原始表点检项 ${out.length} 条（baseName=$baseName, station=$station）');
     return out;
   }
 
   /// 查询临时表（已录入巡检条目）总数。
+  /// 仅作诊断用；分页拉取已改用带满页兜底的 _fetchAllRows。
   Future<int> tempCount({
     required String fullFormName,
     required String contractor,
@@ -538,50 +620,98 @@ class YidaApi {
     return (content is Map ? (content['totalCount'] ?? 0) : 0) as int;
   }
 
-  /// 分页拉取临时表条目。
+  /// 分页拉取临时表条目（对应 JS 的 getzcxjdata 全量循环）。
+  ///
+  /// 关键点（对齐 JS 注释「查询巡检编号和没有巡检编号的数据」）：
+  /// 临时表里已完成的数据不一定都写了巡检编号，只按 xjNum 精确过滤会漏掉这些记录。
+  /// 因此这里先按「表单名 + 承包商 + 周期」全量拉取，再在本地按
+  /// 「编号为空 或 编号等于当前编号」过滤，保证已点检项不丢失。
   Future<List<XjItem>> fetchTempItems({
     required String fullFormName,
     required String contractor,
     required int startTs,
     required int endTs,
     required String xjNum,
+    /// 表单名候选：临时表里可能存「不带周期后缀」或「带【月】/【周】后缀」两种，
+    /// 都查一遍再合并，避免只查其中一种导致 0 条。
+    List<String> formNameVariants = const [],
   }) async {
-    final total = await tempCount(
-      fullFormName: fullFormName,
-      contractor: contractor,
-      startTs: startTs,
-      endTs: endTs,
-      xjNum: xjNum,
-    );
-    final pages = (total / AppConfig.pageSize).ceil();
-    final search = jsonEncode({
-      'selectField_msps6l9b': fullFormName,
-      'radioField_msps6l9c': contractor,
-      'textField_mswhs52v': startTs,
-      'textField_mswhs52w': endTs,
-      'textField_msps6l9f': xjNum,
-    });
+    final names = <String>{fullFormName, ...formNameVariants}.toList();
+    final seen = <String>{};
     final out = <XjItem>[];
-    for (var page = 1; page <= pages; page++) {
-      final json = await _get('searchFormDatas.json', {
-        'formUuid': AppConfig.tempFormUuid,
-        'currentPage': '$page',
-        'pageSize': '${AppConfig.pageSize}',
-        'searchFieldJson': search,
-      });
-      for (final row in _dataList(json)) {
+    var skippedByNum = 0;
+    var totalRows = 0;
+
+    for (final name in names) {
+      // ⚠️ 必须与宜搭浏览器请求完全一致：5 个条件都放进 searchFieldJson，
+      // 尤其 textField_msps6l9f（巡检编号）是临时表的主查询条件，
+      // 省略它会导致接口返回空/错误数据。
+      final searchFields = <String, dynamic>{
+        'selectField_msps6l9b': name,
+        'radioField_msps6l9c': contractor,
+        'textField_mswhs52v': startTs,
+        'textField_mswhs52w': endTs,
+      };
+      if (xjNum.isNotEmpty) {
+        searchFields['textField_msps6l9f'] = xjNum;
+      }
+      debugPrint('[YidaApi] 临时表请求 searchFieldJson=${jsonEncode(searchFields)}');
+
+      final rows = await _fetchAllRows(AppConfig.tempFormUuid, searchFields);
+      totalRows += rows.length;
+
+      for (final row in rows) {
         final item = _toXjItem(row);
+        final rowNum = yidaText(item.data['textField_msps6l9f']);
+        // 编号为空 → 视为属于当前巡检单；有编号则必须与当前编号一致。
+        if (rowNum.isNotEmpty && xjNum.isNotEmpty && rowNum != xjNum) {
+          skippedByNum++;
+          continue;
+        }
+        final id = (row['formInstId'] ?? '').toString();
+        if (id.isNotEmpty && !seen.add(id)) continue;
         out.add(XjItem(
           data: item.data,
-          formInstId: (row['formInstId'] ?? '').toString(),
+          formInstId: id,
           seqText: item.seqText,
         ));
       }
     }
+    final finishedInTemp = out.where((it) => it.completed).length;
+    debugPrint('[YidaApi] 临时表拉取 $totalRows 条（${names.length} 个表单名候选），'
+        '去重后 ${out.length} 条'
+        '（跳过其他编号 $skippedByNum 条，xjNum=$xjNum）'
+        '，radioField_mspsk6g5 有值(已完成) $finishedInTemp 条');
+
+    // 逐条打印临时表巡检单数据（保留原始值，便于看 mspsk6g5 的真实类型/内容）。
+    for (var i = 0; i < out.length; i++) {
+      final it = out[i];
+      final d = it.data;
+      debugPrint(
+        '[临时表#$i] id=${it.formInstId}'
+        ' | 编号=${yidaText(d['textField_msps6l9f'])}'
+        ' | 表单名=${yidaText(d['selectField_msps6l9b'])}'
+        ' | 位置=${it.location}'
+        ' | mspsk6g5=${d['radioField_mspsk6g5']}'
+        ' | 结果=${d['radioField_msvihlap']}'
+        ' | 人=${it.person}'
+        ' | 工号=${it.personNo}'
+        ' | 时间=${it.inspectTime}'
+        ' | completed=${it.completed}',
+      );
+    }
     return out;
   }
 
-  /// 合并原始表 + 临时表：以原始表为基准，临时表命中则用临时表结果。
+  /// 合并原始表 + 临时表：对齐宜搭 new_xjdata_logic 的 merge_reallist 语义。
+  ///
+  /// 规则：
+  /// 1. 原始表（点检标准定义）的每一条都保留，不再用 6 字段组合键去重——
+  ///    不同巡检点可能功能位置/标准相同，旧去重会把它们错误合并，导致条目变少；
+  /// 2. 临时表中「已完成」的条目：
+  ///    - 匹配到原始表条目 → 用临时表条目替换（带点检结果/人/工号/时间）；
+  ///    - 原始表没有对应条目 → 也追加进结果，避免已完成记录丢失；
+  /// 3. 临时表中「未完成」的条目不覆盖原始表。
   List<XjItem> mergeItems(List<XjItem> raw, List<XjItem> temp) {
     const keys = [
       'textField_14hpgba',
@@ -595,19 +725,61 @@ class YidaApi {
           keys.map((k) => (it.data[k] ?? '').toString().trim()).toList(),
         );
 
-    final tempMap = <String, XjItem>{};
+    // 临时表里已完成的条目按匹配键分组；同一个键保留信息最全的一条。
+    final doneTemp = <String, XjItem>{};
     for (final it in temp) {
-      tempMap.putIfAbsent(keyOf(it), () => it);
-    }
-    final seen = <String>{};
-    final out = <XjItem>[];
-    for (final it in raw) {
+      if (!it.completed) continue;
       final k = keyOf(it);
-      if (!seen.add(k)) continue;
-      out.add(tempMap[k] ?? it);
+      final prev = doneTemp[k];
+      if (prev == null || _richness(it) > _richness(prev)) {
+        doneTemp[k] = it;
+      }
+    }
+
+    final matched = <String>{};
+    final out = <XjItem>[];
+    final seenRawIds = <String>{};
+    for (final it in raw) {
+      // 只按记录 ID 去重（同一行重复拉取），不再按字段组合去重。
+      if (it.formInstId.isNotEmpty && !seenRawIds.add(it.formInstId)) continue;
+      final k = keyOf(it);
+      final hit = doneTemp[k];
+      if (hit != null) matched.add(k);
+      out.add(hit ?? it);
+    }
+
+    // 临时表已完成、但原始表没有对应标准定义的条目，也要展示出来。
+    for (final entry in doneTemp.entries) {
+      if (!matched.contains(entry.key)) out.add(entry.value);
+    }
+
+    final doneCount = out.where((it) => it.completed).length;
+    debugPrint('[YidaApi] 合并结果 ${out.length} 条（原始 ${raw.length} + '
+        '临时 ${temp.length}，已完成 $doneCount，未完成 ${out.length - doneCount}）');
+
+    // 逐条打印合并后的点检项（含完成判定，便于核对统计）。
+    // 注意：原始表行也有 formInstId，不能据此判断来源；
+    // 用是否存在临时表专属字段（结果/点检人/时间/mspsk6g5）来标记。
+    for (var i = 0; i < out.length; i++) {
+      final it = out[i];
+      final fromTemp = it.isInspected ||
+          yidaText(it.data['radioField_mspsk6g5']).isNotEmpty;
+      debugPrint(
+        '[合并#$i] 位置=${it.location}'
+        ' | 来源=${fromTemp ? '临时表' : '原始表'}'
+        ' | mspsk6g5=${it.data['radioField_mspsk6g5']}'
+        ' | completed=${it.completed}'
+        ' | 结果=${it.result}',
+      );
     }
     return out;
   }
+
+  /// 完成条目信息丰富度：结果/值/备注/点检人/工号/时间/完成标志非空字符越多越完整。
+  static int _richness(XjItem it) => [
+        it.result, it.value, it.remark, it.person, it.personNo, it.inspectTime,
+        yidaText(it.data['radioField_mspsk6g5']),
+      ].fold<int>(0, (sum, s) => sum + s.length);
 
   XjItem _toXjItem(Map<String, dynamic> row) {
     final fd = (row['formData'] is Map)
@@ -738,6 +910,28 @@ class PlanCalendar {
       '年': '年度',
     };
     return aliases[s] ?? s;
+  }
+
+  /// 归一化巡检单名称：剥掉末尾多出来的周期后缀【周】【月】等。
+  /// 计划配置表存的是「KDC核心机房周巡检表【三电站通用】」（两段），
+  /// 状态表有的周却存成「KDC核心机房周巡检表【三电站通用】【周】」（三段），
+  /// 直接全等比对会漏配。这里只剥「末尾且内容是已知周期」的方括号，
+  /// 电站名【三电站通用】不在周期别名里，不会被误删。
+  static String normalizeFormName(String s) {
+    var out = s.trim();
+    const cycleSet = {
+      '周', '月', '季度', '季', '二个月', '半年', '年度', '年', '按需(当天)', '按需', '当天', '日',
+    };
+    while (true) {
+      final open = out.lastIndexOf('【');
+      if (open < 0) break;
+      final close = out.indexOf('】', open);
+      if (close < 0 || close != out.length - 1) break;
+      final inner = out.substring(open + 1, close).trim();
+      if (!cycleSet.contains(inner)) break;
+      out = out.substring(0, open).trim();
+    }
+    return out;
   }
 
   static String ymd(DateTime d) =>

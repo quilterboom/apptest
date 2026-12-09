@@ -41,6 +41,12 @@ class AppConfig {
       'https://$host/$appType/preview/'
       'FORM-CBD57A99BE1244DAA1245361DFAC2F46KDRV';
 
+  /// 登录后页面：宜搭在 HTML 内嵌 window.loginUser（含当前用户姓名/工号/部门）。
+  /// 带登录 Cookie GET 此页即可解析，无需猜用户信息接口。
+  static const String userInfoPageUrl =
+      'https://$host/$appType/admin/'
+      'FORM-CBD57A99BE1244DAA1245361DFAC2F46KDRV';
+
   /// 参考用的 Cookie 清单：**仅用于诊断打印缺项**。
   /// 实际保存和发送的是 WebView 里的全量 Cookie，不再按此白名单截取，
   /// 否则 due / tfstk / tianshu_corp_user / tianshu_app_type 会被丢掉 → LOGIN FAILED。
