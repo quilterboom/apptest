@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="hello_login_app"
+        android:label="仪控部承包商巡检"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

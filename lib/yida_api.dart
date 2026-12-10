@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -12,6 +13,13 @@ class PlanConfig {
   final String cycle; // radioField_msps6l9e 巡检周期
 
   const PlanConfig({required this.formName, required this.cycle});
+
+  Map<String, dynamic> toJson() => {'formName': formName, 'cycle': cycle};
+
+  factory PlanConfig.fromJson(Map<String, dynamic> m) => PlanConfig(
+        formName: (m['formName'] ?? '').toString(),
+        cycle: (m['cycle'] ?? '').toString(),
+      );
 
   @override
   String toString() => '$formName|$cycle';
@@ -42,6 +50,25 @@ String yidaText(dynamic v) {
   return s;
 }
 
+/// 对齐 main.js generateYidaStyleUuid()（184~218 行）：
+/// 32 位大写 UUID v4（无横线）+ YYYYMMDD，共 40 位。
+String generateYidaStyleUuid() {
+  final rnd = Random.secure();
+  final hex = List<String>.generate(
+    16,
+    (_) => rnd.nextInt(256).toRadixString(16).padLeft(2, '0'),
+  );
+  // UUID v4：第 7 个字节高位固定为 4，第 9 个字节变体位为 8/9/a/b。
+  hex[6] = '${hex[6][0]}4';
+  hex[8] =
+      '${((int.parse(hex[8][0], radix: 16) & 0x3) | 0x8).toRadixString(16)}${hex[8][1]}';
+  final now = DateTime.now();
+  final ymd = '${now.year}'
+      '${now.month.toString().padLeft(2, '0')}'
+      '${now.day.toString().padLeft(2, '0')}';
+  return '${hex.join().toUpperCase()}$ymd';
+}
+
 /// 状态表一条记录（未完成巡检单列表的一行）。
 class XjStatus {
   final String formInstId;
@@ -63,6 +90,28 @@ class XjStatus {
     required this.startTs,
     required this.endTs,
   });
+
+  Map<String, dynamic> toJson() => {
+        'formInstId': formInstId,
+        'xjNum': xjNum,
+        'formName': formName,
+        'contractor': contractor,
+        'cycle': cycle,
+        'status': status,
+        'startTs': startTs,
+        'endTs': endTs,
+      };
+
+  factory XjStatus.fromJson(Map<String, dynamic> m) => XjStatus(
+        formInstId: (m['formInstId'] ?? '').toString(),
+        xjNum: (m['xjNum'] ?? '').toString(),
+        formName: (m['formName'] ?? '').toString(),
+        contractor: (m['contractor'] ?? '').toString(),
+        cycle: (m['cycle'] ?? '').toString(),
+        status: (m['status'] ?? '').toString(),
+        startTs: (m['startTs'] as num?)?.toInt() ?? 0,
+        endTs: (m['endTs'] as num?)?.toInt() ?? 0,
+      );
 
   factory XjStatus.fromFormData(String formInstId, Map<String, dynamic> fd) {
     return XjStatus(
@@ -113,6 +162,20 @@ class XjItem {
     required this.seqText,
   });
 
+  Map<String, dynamic> toJson() => {
+        'data': data,
+        'formInstId': formInstId,
+        'seqText': seqText,
+      };
+
+  factory XjItem.fromJson(Map<String, dynamic> m) => XjItem(
+        data: (m['data'] is Map)
+            ? Map<String, dynamic>.from(m['data'] as Map)
+            : <String, dynamic>{},
+        formInstId: (m['formInstId'] ?? '').toString(),
+        seqText: (m['seqText'] ?? '').toString(),
+      );
+
   String get location => (data['textField_2p3w11z'] ?? '').toString();
   String get system => (data['textField_zaan3gp'] ?? '').toString();
   String get standard =>
@@ -155,6 +218,18 @@ class YidaUser {
     required this.workNo,
     required this.dept,
   });
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'workNo': workNo,
+        'dept': dept,
+      };
+
+  factory YidaUser.fromJson(Map<String, dynamic> m) => YidaUser(
+        name: (m['name'] ?? '').toString(),
+        workNo: (m['workNo'] ?? '').toString(),
+        dept: (m['dept'] ?? '').toString(),
+      );
 
   bool get isValid => name.isNotEmpty || workNo.isNotEmpty;
 }
@@ -486,6 +561,102 @@ class YidaApi {
                   : <String, dynamic>{},
             ))
         .toList(growable: false);
+  }
+
+  /// 对齐 main.js xjstatus()（487~552 行）：点「本期未完成」时调用。
+  /// 按 5 字段（承包商 + 巡检单名 + 周期 + 起 + 止）查状态表：
+  /// - 已有记录 → 返回该记录的巡检任务例行编号 textField_mt3xua9w；
+  /// - 没有记录 → 新建一条「未完成」状态表记录（含新编号），返回编号。
+  ///
+  /// ⚠️ 起止统一写日期级时间戳（首日 / 末日 00:00），与抓包里已有的状态表记录一致；
+  /// 表单名写配置表原值（三段式 `名称【电站】【周期】`），与 JS 的 str 一致。
+  Future<String> ensureStatusRow({
+    required String contractor,
+    required String formName,
+    required String cycle,
+    required DateTime start,
+    required DateTime end,
+    String? fixedNum,
+  }) async {
+    final s = DateTime(start.year, start.month, start.day).millisecondsSinceEpoch;
+    final e = DateTime(end.year, end.month, end.day).millisecondsSinceEpoch;
+    // 配置表存两段式（如 KNS数据季度巡检表【三电站通用】），
+    // 状态表要三段式（补上【季】），查询和插入都用同一个值。
+    final fullName = PlanCalendar.fullFormName(formName, cycle);
+    final search = <String, dynamic>{
+      AppConfig.statusContractorField: contractor,
+      AppConfig.statusFormNameField: fullName,
+      AppConfig.statusCycleField: cycle,
+      AppConfig.statusStartField: s,
+      AppConfig.statusEndField: e,
+    };
+    debugPrint('[YidaApi] 状态表 5 字段查询=${jsonEncode(search)}');
+
+    XjStatus? hitOf(List<Map<String, dynamic>> list) => matchStatus(
+          list
+              .map(
+                (r) => XjStatus.fromFormData(
+                  (r['formInstId'] ?? '').toString(),
+                  (r['formData'] is Map)
+                      ? Map<String, dynamic>.from(r['formData'] as Map)
+                      : <String, dynamic>{},
+                ),
+              )
+              .toList(),
+          contractor: contractor,
+          formName: fullName,
+          cycle: cycle,
+          start: start,
+          end: end,
+        );
+
+    // 先按 5 字段服务端过滤；radio/select 值格式差异可能查不到，
+    // 再降级为全量拉取 + 本地宽松匹配，尽量避免重复新增。
+    var hit = hitOf(await _fetchAllRows(AppConfig.statusFormUuid, search));
+    if (hit == null) {
+      hit = hitOf(await _fetchAllRows(AppConfig.statusFormUuid, const {}));
+    }
+    if (hit != null && hit.xjNum.isNotEmpty) {
+      debugPrint('[YidaApi] 状态表已有记录 → 复用巡检编号 ${hit.xjNum}');
+      return hit.xjNum;
+    }
+
+    // 离线补建时传入本地已生成的编号，保证与临时表里录入的编号一致；
+    // 联网正常进入时 fixedNum 为空，仍现场生成。
+    final no = (fixedNum != null && fixedNum.isNotEmpty)
+        ? fixedNum
+        : generateYidaStyleUuid();
+    final data = <String, dynamic>{
+      ...search,
+      AppConfig.statusNumField: no,
+      AppConfig.statusValueField: '未完成',
+    };
+    await _post('saveFormData.json', {
+      'formUuid': AppConfig.statusFormUuid,
+      'appType': AppConfig.appType,
+      'formDataJson': jsonEncode(data),
+    });
+    debugPrint('[YidaApi] 状态表新建「未完成」记录，巡检编号=$no');
+    return no;
+  }
+
+  /// 离线补建状态表：复用离线时本地生成的编号。
+  Future<void> ensureStatusRowWithNum({
+    required String contractor,
+    required String formName,
+    required String cycle,
+    required DateTime start,
+    required DateTime end,
+    required String fixedNum,
+  }) async {
+    await ensureStatusRow(
+      contractor: contractor,
+      formName: formName,
+      cycle: cycle,
+      start: start,
+      end: end,
+      fixedNum: fixedNum,
+    );
   }
 
   /// 依次取第一个非空字符串值。
@@ -820,16 +991,155 @@ class YidaApi {
   }
 
   /// 更新一条临时表记录（对应 updatedatatozctable / updateFormData）。
+  /// ⚠️ 参数名是 updateFormDataJson，不是 saveFormData 用的 formDataJson。
+  /// 抓包成功请求：_csrf_token + formInstId + updateFormDataJson。
   Future<void> updateTempItem(
     String formInstId,
     Map<String, dynamic> formData,
   ) async {
     await _post('updateFormData.json', {
-      'formUuid': AppConfig.tempFormUuid,
-      'appType': AppConfig.appType,
       'formInstId': formInstId,
-      'formDataJson': jsonEncode(formData),
+      'updateFormDataJson': jsonEncode(formData),
     });
+  }
+
+  /// 对齐 main.js onChange_suntable 的 getzcxjdatacount：
+  /// 按 7 字段在临时表匹配，命中返回第一条 formInstId，否则 null。
+  /// ⚠️ 巡检编号用的是「巡检任务例行编号」textField_msps6l9f（= 状态表 textField_mt3xua9w）。
+  Future<String?> findTempInstId(Map<String, dynamic> matchFields) async {
+    final json = await _get('searchFormDataIds.json', {
+      'formUuid': AppConfig.tempFormUuid,
+      'searchFieldJson': jsonEncode(matchFields),
+    });
+    final content = json['content'];
+    if (content is! Map) return null;
+    final data = content['data'];
+    if (data is! List || data.isEmpty) return null;
+    final first = data.first;
+    // 多数返回 FINST-xxx 字符串；个别版本返回 {formInstId: ...} Map。
+    final id = first is Map
+        ? (first['formInstId'] ?? first['id'] ?? '').toString()
+        : (first?.toString() ?? '');
+    return id.isEmpty ? null : id;
+  }
+
+  /// 对齐 main.js onChange_suntable 的完整写入语义：
+  /// 1) 7 字段匹配临时表（单名/电站/功能位置/承包商/起止/巡检编号）；
+  /// 2) 命中 → updateFormData，只写结果/值/备注/点检人/工号/时间 6 字段；
+  /// 3) 未命中 → saveFormData，写整行（含 14 个点检字段 + 6 字段）。
+  ///
+  /// 返回 'update' / 'insert'，供 UI 提示。所有写入都走这里，保证幂等：
+  /// 反复点同一行只会 update，不会重复新增。
+  Future<String> syncTempItem({
+    required Map<String, dynamic> rowData,
+    required String contractor,
+    required String fullFormName,
+    required String cycle,
+    required String taskNo,
+    required int startTs,
+    required int endTs,
+    required String station,
+    required String result,
+    required String value,
+    required String remark,
+    required String userName,
+    required String userNo,
+  }) async {
+    final match = <String, dynamic>{
+      // 巡检单名称（不含【电站】【周期】后缀，取原始表行的值）
+      'textField_14hpgba': yidaText(rowData['textField_14hpgba']),
+      // 电站
+      'textField_wvarbz4': yidaText(rowData['textField_wvarbz4']),
+      // 功能位置
+      'textField_2p3w11z': yidaText(rowData['textField_2p3w11z']),
+      // 承包商
+      'radioField_msps6l9c': contractor,
+      // 巡检日期周期
+      'textField_mswhs52v': startTs,
+      'textField_mswhs52w': endTs,
+      // 巡检任务例行编号
+      'textField_msps6l9f': taskNo,
+    };
+    debugPrint('[YidaApi] 临时表 7 字段匹配=${jsonEncode(match)}');
+    final instId = await findTempInstId(match);
+
+    // 对齐 JS 1584~1590 / 1638~1640：无论改的是结果/值/备注，都写这 6 字段。
+    final nowText = PlanCalendar.format(DateTime.now());
+    final writeFields = <String, dynamic>{
+      'radioField_msvihlap': result,
+      'textField_msvihlaq': value,
+      'textField_msvihlar': remark,
+      'textField_mtjf0rx4': userName,
+      'textField_mwkhh7p2': userNo,
+      'textField_mtjgbumb': nowText,
+    };
+
+    if (instId != null) {
+      await updateTempItem(instId, writeFields);
+      debugPrint('[YidaApi] 临时表命中 $instId → 修改（6 字段）');
+      return 'update';
+    }
+
+    // 未命中 → 新增整行，字段清单照抄 JS 1598~1641。
+    final full = <String, dynamic>{
+      'cascadeDateField_mspsk6g2': [startTs, endTs],
+      'textField_mswhs52v': startTs,
+      'textField_mswhs52w': endTs,
+      'textField_msps6l9f': taskNo,
+      'selectField_msps6l9b': fullFormName,
+      'radioField_msps6l9c': contractor,
+      'radioField_msps6l9e': cycle,
+      'textField_wvarbz4': station,
+      'textField_14hpgba': yidaText(rowData['textField_14hpgba']),
+      'textField_2p3w11z': yidaText(rowData['textField_2p3w11z']),
+      ...writeFields,
+    };
+    // JS 从 rowData 原样带过去的 14 个点检字段。
+    const pointFields = [
+      'textField_8rdpgw0',
+      'textField_83qomil',
+      'textField_axcvbhn',
+      'textField_c81dnar',
+      'textField_d4e0mes',
+      'textField_e51tqf1',
+      'textField_hj2eqa9',
+      'textField_ib6e21i',
+      'textField_lmcvygm',
+      'textField_mgt7h26',
+      'textField_tasvv4i',
+      'textField_u9y4z3n',
+      'textField_zaan3gp',
+      'textField_zeilek8',
+    ];
+    for (final k in pointFields) {
+      full[k] = rowData[k] ?? '';
+    }
+    await saveTempItem(full);
+    debugPrint('[YidaApi] 临时表未命中 → 新增整行（${full.length} 字段）');
+    return 'insert';
+  }
+
+  /// 从离线队列 job 还原参数并补传临时表。
+  /// job 由 InspectionPage 在录入时写入，字段与 syncTempItem 参数一一对应。
+  Future<String> syncTempItemFromJob(Map<String, dynamic> job) async {
+    final rowData = (job['rowData'] is Map)
+        ? Map<String, dynamic>.from(job['rowData'] as Map)
+        : <String, dynamic>{};
+    return syncTempItem(
+      rowData: rowData,
+      contractor: (job['contractor'] ?? '').toString(),
+      fullFormName: (job['fullFormName'] ?? '').toString(),
+      cycle: (job['cycle'] ?? '').toString(),
+      taskNo: (job['taskNo'] ?? '').toString(),
+      startTs: (job['startTs'] as num?)?.toInt() ?? 0,
+      endTs: (job['endTs'] as num?)?.toInt() ?? 0,
+      station: (job['station'] ?? '').toString(),
+      result: (job['result'] ?? '').toString(),
+      value: (job['value'] ?? '').toString(),
+      remark: (job['remark'] ?? '').toString(),
+      userName: (job['userName'] ?? '').toString(),
+      userNo: (job['userNo'] ?? '').toString(),
+    );
   }
 }
 
@@ -877,6 +1187,22 @@ class PlanRow {
     final now = DateTime.now();
     return !now.isBefore(range.start) && !now.isAfter(range.end);
   }
+
+  /// 巡检周期尚未开始（点在计划卡片上要提示「此巡检单还未开始」）。
+  bool get isFuture => DateTime.now().isBefore(range.start);
+
+  /// 巡检周期已结束。
+  bool get isPast => DateTime.now().isAfter(range.end);
+
+  /// 带上状态表返回的巡检编号，供录入页写入临时表。
+  PlanRow copyWith({String? xjNum, String? statusInstId}) => PlanRow(
+        formName: formName,
+        cycle: cycle,
+        range: range,
+        status: status,
+        xjNum: xjNum ?? this.xjNum,
+        statusInstId: statusInstId ?? this.statusInstId,
+      );
 }
 
 /// 巡检周期计算：把 main.js 的 generateTimeRange(type) 移植到 Dart，
@@ -910,6 +1236,26 @@ class PlanCalendar {
       '年': '年度',
     };
     return aliases[s] ?? s;
+  }
+
+  /// 拼成状态表要求的三段式 `巡检单名称【电站】【周期】`。
+  /// ⚠️ 周期用配置表原值（如「季」），不做 normalizeCycle（那会得到「季度」，
+  /// 与用户确认的 `KNS数据季度巡检表【三电站通用】【季】` 不一致）。
+  /// 已经带周期后缀的原样返回，避免重复追加。
+  static String fullFormName(String formName, String cycle) {
+    final s = formName.trim();
+    final c = cycle.trim();
+    if (s.isEmpty || c.isEmpty) return s;
+    final open = s.lastIndexOf('【');
+    if (open >= 0 && s.indexOf('】', open) == s.length - 1) {
+      final inner = s.substring(open + 1, s.length - 1).trim();
+      const cycleSet = {
+        '周', '月', '季度', '季', '二个月', '半年', '年度', '年',
+        '按需(当天)', '按需', '当天', '日',
+      };
+      if (cycleSet.contains(inner)) return s;
+    }
+    return '$s【$c】';
   }
 
   /// 归一化巡检单名称：剥掉末尾多出来的周期后缀【周】【月】等。

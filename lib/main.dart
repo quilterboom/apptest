@@ -7,10 +7,27 @@ import 'package:webview_flutter/webview_flutter.dart';
 
 import 'config.dart';
 import 'home_pages.dart';
+import 'offline_store.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  _startOfflineAutoSync();
   runApp(const MyApp());
+}
+
+/// 离线自动补传：App 回到前台 / 每 30 秒尝试把本地队列同步到宜搭。
+/// [OfflineSync.flush] 内部会判断登录态与待同步队列，无任务时直接返回，开销极小。
+Timer? _offlineSyncTimer;
+AppLifecycleListener? _lifecycleListener;
+
+void _startOfflineAutoSync() {
+  // 回到前台立即补传（含从钉钉/后台切回、网络恢复后的首次前台）。
+  _lifecycleListener = AppLifecycleListener(
+    onResume: () => unawaited(OfflineSync.instance.flush()),
+  );
+  _offlineSyncTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+    unawaited(OfflineSync.instance.flush());
+  });
 }
 
 class MyApp extends StatelessWidget {
@@ -190,6 +207,10 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
         },
       ))
       ..loadRequest(Uri.parse(AppConfig.loginUrl));
+    // 常驻轮询：无论用哪种登录方式（扫码 / 账号密码 / 钉钉授权），
+    // 只要 WebView 里的 Cookie 一齐全，就立刻盖「登录中」蒙版并进入巡检单，
+    // 不让宜搭表单的渲染过程露出来。
+    _startPolling();
   }
 
   /// 钉钉「使用 App 授权快速登录」会跳 dingtalk:// 拉起钉钉 App；
@@ -354,8 +375,22 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
       final csrf = found['c_csrf'] ?? found['tianshu_csrf_token'];
       final main = found['yida_user_cookie'];
       if (csrf == null || main == null || main.value.isEmpty) {
-        if (mounted) setState(() => _hint = '等待登录完成（尚未获取到登录态）…');
+        // 未登录阶段不要覆盖登录页顶部的操作提示；只有蒙版已经盖上了才更新等待文案。
+        if (mounted && _maskVisible) {
+          setState(() => _hint = '等待登录完成（尚未获取到登录态）…');
+        }
         return;
+      }
+      // ★ 登录态就绪：立刻盖上「登录中」蒙版，把正在渲染的宜搭表单挡在底层。
+      // 无论扫码 / 账号密码 / 钉钉授权，只要 Cookie 齐全就是这一步，
+      // 避免用户看到 TableFieldChildForm / TextField 等宜搭组件渲染出来的页面。
+      if (mounted && !_maskVisible) {
+        setState(() {
+          _maskVisible = true;
+          _timedOut = false;
+          _hint = '登录成功，正在进入巡检单…';
+        });
+        _startPolling(); // 盖上蒙版后重置超时计时
       }
       final prefs = await SharedPreferences.getInstance();
       // 先清掉上一次登录残留的旧票据，避免新旧 Cookie 混在一条请求里。

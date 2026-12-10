@@ -95,6 +95,9 @@ class AppConfig {
   static const String statusStartField = 'textField_mt3uc6wy';
   static const String statusEndField = 'textField_mt3uc6wz';
   static const String statusValueField = 'textField_mt3s3un7';
+  /// 状态表里存「巡检任务例行编号」的字段（= textField_msps6l9f）。
+  /// 新建状态表记录时自己生成一个，后续录入临时表共用这个编号。
+  static const String statusNumField = 'textField_mt3xua9w';
 
   /// 接口查询失败时的承包商兜底清单。
   static const List<String> contractors = [
