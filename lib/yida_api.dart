@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'config.dart';
@@ -390,6 +392,9 @@ class YidaApi {
       throw YidaException('$path 返回非 JSON（可能登录态失效）：${body.substring(0, body.length.clamp(0, 120))}');
     }
     if (json['success'] == false) {
+      // 完整响应打到日志（UI 仍只显示 errorMsg，避免超长 SnackBar）。
+      debugPrint('[YidaApi] $path success=false 完整响应: '
+          '${body.substring(0, body.length.clamp(0, 2000))}');
       throw YidaException('$path 失败：${json['errorMsg'] ?? '未知错误'}');
     }
     return json;
@@ -1141,6 +1146,615 @@ class YidaApi {
       userNo: (job['userNo'] ?? '').toString(),
     );
   }
+
+  // ===== 人员选择 / 发起审批（2026-12-10 抓包确认）=====
+
+  /// 通用 GET：用于不在 formApiBase 下的接口（query/userservice 等）。
+  /// 这些接口在根路径，**不能**复用 _get（它会拼 /dingtalk/web/APP_/v1/form）。
+  Future<Map<String, dynamic>> _getAbs(
+      String url, Map<String, String> params) async {
+    final u = Uri.parse(url);
+    final uri = u.replace(queryParameters: {
+      '_csrf_token': _csrfToken,
+      ...params,
+    });
+    final resp = await http.get(uri, headers: _headers);
+    return _parse(resp.body, u.pathSegments.last);
+  }
+
+  /// 通用 POST：query 带 _api/_mock/_stamp（对齐抓包），body 自动补 _csrf_token。
+  Future<Map<String, dynamic>> _postAbs(
+      String url, Map<String, String> params) async {
+    final u = Uri.parse(url);
+    final uri = u.replace(queryParameters: {
+      '_api': 'nattyFetch',
+      '_mock': 'false',
+      '_stamp': '${DateTime.now().millisecondsSinceEpoch}',
+    });
+    final resp = await http.post(uri, headers: _headers, body: {
+      '_csrf_token': _csrfToken,
+      ...params,
+    });
+    return _parse(resp.body, u.pathSegments.last);
+  }
+
+  /// 生成 24 位十六进制 id（对齐抓包 ossRequestId 的 ObjectId 格式：
+  /// 前 8 位秒级时间戳 + 16 位随机数，如 6B1B8A69D6C2B53933D77A30）。
+  static String _newObjectId() {
+    final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+    final rnd = Random();
+    final buf = StringBuffer(ts.toRadixString(16).padLeft(8, '0'));
+    for (var i = 0; i < 8; i++) {
+      buf.write(rnd.nextInt(256).toRadixString(16).padLeft(2, '0'));
+    }
+    return buf.toString().toUpperCase();
+  }
+
+  /// 上传异常图片到宜搭 OSS（抓包实证 2026-12-11 的 4 步链路）：
+  ///  1) GET  query/fileControl/canUpload.json         → canUpload == 'y'
+  ///  2) GET  /ossSign?fileName&fileSize&contentType&objectName
+  ///        → host/accessid/policy/signature/objectName/downloadUrl/previewUrl
+  ///  3) POST host（multipart: OSSAccessKeyId/policy/signature/key/
+  ///        Content-Disposition/file）→ 204
+  ///  4) POST query/attach/uploadCallBack.json（登记附件）
+  /// 返回可直接填入 imageField_mspsk6g7 的 UploadedImage。
+  Future<UploadedImage> uploadImage(XFile file) async {
+    final bytes = await file.readAsBytes();
+    if (bytes.isEmpty) throw YidaException('图片文件为空');
+    final name = file.name.isNotEmpty ? file.name : 'image.png';
+    final size = bytes.length;
+
+    // MIME：优先 XFile.mimeType，缺失时按扩展名兜底。
+    var mime = file.mimeType ?? '';
+    if (mime.isEmpty || mime == 'application/octet-stream') {
+      final ext = name.contains('.') ? name.split('.').last.toLowerCase() : 'png';
+      mime = ext == 'jpg' ? 'image/jpeg' : 'image/$ext';
+    }
+
+    // ① 是否允许上传（对齐抓包：带 _api/_mock/_stamp）。
+    final can = await _getAbs(
+      '${AppConfig.uploadApiBase}/fileControl/canUpload.json',
+      {
+        '_api': 'nattyFetch',
+        '_mock': 'false',
+        '_stamp': '${DateTime.now().millisecondsSinceEpoch}',
+      },
+    );
+    final canUpload = (can['content'] is Map)
+        ? (can['content']['canUpload'] ?? '').toString()
+        : '';
+    if (canUpload.isNotEmpty && canUpload != 'y') {
+      throw YidaException('宜搭不允许上传图片（canUpload=$canUpload）');
+    }
+
+    // ② 取 OSS 签名。初始 objectName 用 appType/yyyy/MM-dd/uuid.ext；
+    //    服务端会返回真正的 objectName（上传 key 与 fileUuid 都用返回值）。
+    final now = DateTime.now();
+    final monthDay = '${now.month.toString().padLeft(2, '0')}-'
+        '${now.day.toString().padLeft(2, '0')}';
+    final ext = name.contains('.') ? name.split('.').last.toLowerCase() : 'png';
+    final initObjectName =
+        '${AppConfig.appType}/${now.year}/$monthDay/${_newObjectId()}.$ext';
+    final signResp = await _getAbs(
+      AppConfig.ossSignUrl,
+      {
+        // 关键：ossSign 在根路径，必须带 appType 指明组织，否则报「未在组织内」。
+        'appType': AppConfig.appType,
+        '_api': 'nattyFetch',
+        '_mock': 'false',
+        '_stamp': '${DateTime.now().millisecondsSinceEpoch}',
+        'fileName': name,
+        'fileSize': '$size',
+        'contentType': mime,
+        'isOpen': 'n',
+        'newContext': 'y',
+        'objectName': initObjectName,
+        'procInstId': '',
+        'businessType': '',
+        'accelerate': 'y',
+      },
+    );
+    final sign = signResp['content'];
+    if (sign is! Map) throw YidaException('ossSign 未返回签名信息');
+    final host = (sign['host'] ?? '').toString();
+    final objectName = (sign['objectName'] ?? initObjectName).toString();
+    final accessid = (sign['accessid'] ?? '').toString();
+    final policy = (sign['policy'] ?? '').toString();
+    final signature = (sign['signature'] ?? '').toString();
+    final previewUrl = (sign['previewUrl'] ?? '').toString();
+    final downloadUrl = (sign['downloadUrl'] ?? '').toString();
+    if (host.isEmpty || policy.isEmpty || signature.isEmpty) {
+      throw YidaException('ossSign 签名不完整，无法上传');
+    }
+
+    debugPrint('[YidaApi] 上传图片 name=$name size=$size mime=$mime');
+
+    // ③ OSS 直传：手动构造 multipart/form-data 字节，再用 http.post(body: bytes)。
+    //    ⚠️ 不能用 http.MultipartRequest：它的 body 是 Stream、无 Content-Length，
+    //    Dart 会自动加 Transfer-Encoding: chunked。OSS PostObject 不支持 chunked，
+    //    会把 chunk size 行当作 multipart 内容 → MalformedPOSTRequest。
+    //    浏览器 FormData 会算好 Content-Length，所以网页端能成功。
+    final boundary = '----YidaUploadBoundary'
+        '${DateTime.now().millisecondsSinceEpoch}'
+        '${_newObjectId().substring(0, 8)}';
+    final bodyBuilder = BytesBuilder(copy: false);
+
+    void addField(String fieldName, String value) {
+      bodyBuilder.add(utf8.encode(
+        '--$boundary\r\n'
+        'Content-Disposition: form-data; name="$fieldName"\r\n'
+        '\r\n'
+        '$value\r\n',
+      ));
+    }
+
+    // 字段顺序对齐 OSS PostObject；policy 里含 Content-Disposition 的 eq 条件，
+    // 值必须与 ossSign 时用 fileName 拼出的完全一致，否则会 AccessDenied。
+    addField('key', objectName);
+    addField('OSSAccessKeyId', accessid);
+    addField('policy', policy);
+    addField('signature', signature);
+    addField('Content-Disposition', 'attachment; filename=$name');
+    // file 必须是最后一个表单域。
+    bodyBuilder.add(utf8.encode(
+      '--$boundary\r\n'
+      'Content-Disposition: form-data; name="file"; filename="$name"\r\n'
+      'Content-Type: $mime\r\n'
+      '\r\n',
+    ));
+    bodyBuilder.add(bytes);
+    bodyBuilder.add(utf8.encode('\r\n--$boundary--\r\n'));
+
+    final ossBytes = bodyBuilder.takeBytes();
+    debugPrint('[YidaApi] OSS multipart body len=${ossBytes.length} '
+        'boundary=$boundary');
+    final ossResp = await http.post(
+      Uri.parse(host),
+      headers: <String, String>{
+        'Content-Type': 'multipart/form-data; boundary=$boundary',
+      },
+      body: ossBytes,
+    );
+    // OSS 成功返回 204 No Content。
+    if (ossResp.statusCode != 200 && ossResp.statusCode != 204) {
+      throw YidaException(
+          '图片上传到 OSS 失败（HTTP ${ossResp.statusCode}）：'
+          '${ossResp.body.substring(0, ossResp.body.length.clamp(0, 200))}');
+    }
+
+    // ④ 回调登记附件（objectName / ossRequestId 用上面生成的值）。
+    await _postAbs(
+      '${AppConfig.uploadApiBase}/attach/uploadCallBack.json',
+      {
+        'appType': AppConfig.appType,
+        'fileName': name,
+        'fileSize': '$size',
+        'objectName': objectName,
+        'formUuid': AppConfig.processFormUuid,
+        'procInstId': '',
+        'ossRequestId': _newObjectId(),
+        'businessType': 'inst',
+      },
+    );
+
+    return UploadedImage(
+      name: name,
+      previewUrl: previewUrl,
+      downloadUrl: downloadUrl,
+      size: size,
+      url: downloadUrl,
+      fileUuid: objectName,
+      localPath: file.path,
+    );
+  }
+
+  /// 工号归一化：P258583 / 258583 → P258583；其它返回 null。
+  static String? _normalizeWorkNo(String k) {
+    final s = k.trim().toUpperCase();
+    if (RegExp(r'^P\d{5,8}$').hasMatch(s)) return s;
+    if (RegExp(r'^\d{5,8}$').hasMatch(s)) return 'P$s';
+    return null;
+  }
+
+  /// 按姓名 / 拼音 / 工号搜索人员。
+  /// 抓包：GET /query/userservice/searchUsersOrDepts.json?start=0&size=50&key=...
+  /// 人员项 dept=false，部门项 dept=true 必须过滤掉。
+  /// 工号额外用 getUserInfos 精确补查（搜索接口实测只覆盖姓名/拼音）。
+  Future<List<YidaEmployee>> searchEmployees(String key) async {
+    final k = key.trim();
+    if (k.isEmpty) return <YidaEmployee>[];
+    final merged = <String, YidaEmployee>{};
+
+    final search = await _getAbs(
+      '${AppConfig.userServiceApiBase}/searchUsersOrDepts.json',
+      {
+        'start': '0',
+        'size': '${AppConfig.employeePageSize}',
+        'key': k,
+        'appType': AppConfig.appType,
+      },
+    );
+    final content = search['content'];
+    final values = content is Map ? (content['values'] as List? ?? const []) : const [];
+    for (final v in values) {
+      if (v is! Map) continue;
+      if (v['dept'] == true) continue; // 部门不是人
+      final e = YidaEmployee.fromSearch(v);
+      if (e.id.isNotEmpty) merged[e.id] = e;
+    }
+
+    final workNo = _normalizeWorkNo(k);
+    if (workNo != null) {
+      try {
+        for (final e in await getEmployeeInfos([workNo])) {
+          merged.putIfAbsent(e.id, () => e);
+        }
+      } catch (err) {
+        debugPrint('[YidaApi] 工号精确查询失败（忽略）: $err');
+      }
+    }
+    return merged.values.toList();
+  }
+
+  /// 按工号批量取人员详情：POST /query/userservice/getUserInfos.json
+  /// body: ids=["P258583"]、needFullDeptPath=y。
+  Future<List<YidaEmployee>> getEmployeeInfos(List<String> ids) async {
+    if (ids.isEmpty) return <YidaEmployee>[];
+    final json = await _postAbs(
+      '${AppConfig.userServiceApiBase}/getUserInfos.json',
+      {
+        'ids': jsonEncode(ids),
+        'needFullDeptPath': 'y',
+      },
+    );
+    final list = json['content'] as List? ?? const [];
+    return list
+        .whereType<Map>()
+        .map((m) => YidaEmployee.fromInfo(m))
+        .where((e) => e.id.isNotEmpty)
+        .toList();
+  }
+
+  /// startInstance 的 formData 单元（抓包格式）。
+  /// [text] 用于 SelectField/RadioField 等 value+text 双写组件；
+  /// [extra] 用于 CascadeDateField 等需要字段级附加键（如 dateType）的组件。
+  static Map<String, dynamic> _field(
+          String comp, String fieldId, String label, dynamic value,
+          {String? text, Map<String, dynamic>? extra}) =>
+      {
+        'componentName': comp,
+        'fieldId': fieldId,
+        'label': label,
+        'fieldData': text == null
+            ? {'value': value}
+            : {'value': value, 'text': text},
+        if (extra != null) ...extra,
+      };
+
+  /// RadioField 单元：抓包里带 value + text + options。
+  static Map<String, dynamic> _radio(
+          String fieldId, String label, String v) =>
+      {
+        'componentName': 'RadioField',
+        'fieldId': fieldId,
+        'label': label,
+        'fieldData': {'value': v, 'text': v},
+        'options': [
+          {'text': v, 'value': v, 'syncLabelValue': true},
+        ],
+      };
+
+  /// EmployeeField 提交值格式：抓包实证（选是 + 选人 + 提交成功）：
+  /// [{"label":"张怡波","avatar":"//img.alicdn.com/...","key":"P253082"}]
+  /// 即对象数组，key 为工号，label 为姓名，avatar 为头像 URL。
+  static List<dynamic> employeeFieldValue(YidaEmployee? e) => e == null
+      ? <dynamic>[]
+      : <dynamic>[
+          {'label': e.name, 'avatar': e.avatar, 'key': e.id},
+        ];
+
+  /// 把毫秒时间戳格式化为宜搭 CascadeDateField 要求的 'YYYY-MM-DD HH:mm:ss'。
+  /// 原 main.js formatDate/generateTimeRange 返回的就是这种字符串对象
+  /// （getValue()['start'] / ['end']），不是时间戳数组。
+  static String _formatYidaDate(int ms) {
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${d.year}-${two(d.month)}-${two(d.day)} '
+        '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
+  /// 把点检条目转成审批表单点检表（tableField_mspsk6g3）的二维数组。
+  /// 抓包实证每行是 5 个子字段的数组：点检内容 / 点检结果 / 值 / 备注 / 巡检状态。
+  /// value 结构：[[{子字段},{子字段},...], [{...},...], ...]
+  static List<dynamic> buildInspectionTable(
+    List<XjItem> items, {
+    required String operatorNo,
+  }) {
+    final rows = <dynamic>[];
+    for (var i = 0; i < items.length; i++) {
+      final it = items[i];
+      // 点检内容：对齐网页 main.js「序号 = 下标 + 1」，seqText 开头是空的「序号:」，
+      // 这里补上数字（seqText 本身是 rowKey，不可改动）。
+      final content = it.seqText.replaceFirst('序号:', '序号:${i + 1}');
+      // 点检人/工号/时间优先取条目自身录入值，工号缺省回退到当前登录人。
+      final person = it.person;
+      final personNo = it.personNo.isNotEmpty ? it.personNo : operatorNo;
+      final time = it.inspectTime;
+      final statusBuf = StringBuffer('点检人：$person 点检人工号：$personNo');
+      if (time.isNotEmpty) statusBuf.write(' 点检时间：$time');
+
+      // 点检结果：优先用主表 radioField_mspsk6g5 的值，回退到临时表结果字段。
+      final rawResult = yidaText(it.data[AppConfig.cellResultField]);
+      final result = rawResult.isNotEmpty
+          ? rawResult
+          : (it.result.isNotEmpty ? it.result : '正常');
+      rows.add(<dynamic>[
+        _field('TextareaField', AppConfig.cellContentField, '点检内容', content),
+        _radio(AppConfig.cellResultField, '点检结果', result),
+        _field('TextField', AppConfig.cellValueField, '值', it.value),
+        _field('TextField', AppConfig.cellRemarkField, '备注', it.remark),
+        _field('TextareaField', AppConfig.cellStatusField, '巡检状态',
+            statusBuf.toString()),
+      ]);
+    }
+    return rows;
+  }
+
+  /// 发起审批流程：POST /{appType}/query/instance/startInstance.json
+  /// 成功返回 formInstId（流程实例 ID）。
+  ///
+  /// ⚠️ formData 必须对齐 evaluatePlus 返回的流程表单全字段结构（14 项），
+  /// 缺字段或字段 value 类型错误（如日期传数组而非对象）都会被宜搭判「参数异常」。
+  Future<String> startInspectionApproval(ApprovalRequest req) async {
+    // CascadeDateField 实证结构：{'startDate': 毫秒, 'endDate': 毫秒}。
+    // 来自成功提交的 startInstance 请求体（cascadeDateField_mspsk6g2）。
+    final dateValue = <String, int>{
+      'startDate': req.startTs,
+      'endDate': req.endTs,
+    };
+    // 点检表：把录入的每条点检数据转成抓包格式的子表二维数组。
+    final tableValue = buildInspectionTable(
+      req.items,
+      operatorNo: req.operatorNo,
+    );
+    debugPrint('[YidaApi] 点检表行数=${req.items.length}');
+    final fields = <Map<String, dynamic>>[
+      _field('TextField', AppConfig.flowTaskNoField, '巡检任务例行编号',
+          req.taskNo),
+      _radio(AppConfig.flowContractorField, '承包商选择', req.contractor),
+      // SelectField 实证：value + text 双写（抓包成功样本）。
+      _field('SelectField', AppConfig.flowFormNameField, '巡检单名称',
+          req.formName, text: req.formName),
+      _radio(AppConfig.flowCycleField, '周期', req.cycle),
+      // CascadeDateField 实证：value={startDate,endDate} 毫秒 + 字段级 dateType。
+      _field('CascadeDateField', AppConfig.flowDateField, '日期区间',
+          dateValue, extra: {'dateType': 'yyyy-MM-dd'}),
+      _field('TextField', AppConfig.flowStatField, '巡检完成情况',
+          '未完成:${req.todoCount}，已完成:${req.doneCount}'),
+      // evaluatePlus 里存在但业务用不到的只读字段，按空结构补齐避免参数校验失败。
+      _field('TextField', 'textField_mspu8d6c', 'textField_mspu8d6c', ''),
+      // 点检表：填充真实点检数据（每行 5 个子字段）。
+      _field('TableField', AppConfig.tableFieldId, '点检表', tableValue),
+      // 异常图片：value 是对象数组 [{name,previewUrl,downloadUrl,size,url,fileUuid}]。
+      _field('ImageField', AppConfig.flowImageField, '异常图片上传',
+          req.images.map((im) => im.toFormValue()).toList()),
+      _field('TextareaField', AppConfig.flowSummaryField, '异常摘要',
+          req.summary),
+      // 必填项（schema validation: required）
+      _radio(AppConfig.flowNeedMonitorField, '是否需要选择班长',
+          req.needMonitor ? '是' : '否'),
+      _field('EmployeeField', AppConfig.flowMonitorField, '班长选择',
+          employeeFieldValue(req.monitor)),
+      _field('EmployeeField', AppConfig.flowSupervisorField, '主管选择',
+          employeeFieldValue(req.supervisor)),
+      _field('TextField', AppConfig.flowOperatorField, '当前操作人工号',
+          req.operatorNo),
+    ];
+    final formDataJson = jsonEncode(fields);
+    debugPrint('[YidaApi] startInstance 请求 formData=$formDataJson');
+    final json = await _postAbs(
+      '${AppConfig.instanceApiBase}/startInstance.json',
+      {
+        'formUuid': AppConfig.processFormUuid,
+        'appType': AppConfig.appType,
+        'deptId': '',
+        'orderNum': '',
+        'processCode': AppConfig.processCode,
+        'formData': formDataJson,
+      },
+    );
+    final c = json['content'];
+    final id = c is Map ? (c['formInstId'] ?? '').toString() : '';
+    debugPrint('[YidaApi] 审批流程已发起 formInstId=$id '
+        'needMonitor=${req.needMonitor} '
+        'monitor=${req.monitor?.id ?? '-'} supervisor=${req.supervisor?.id ?? '-'}');
+    return id;
+  }
+}
+
+/// 宜搭人员（选人组件结果）。
+/// 搜索接口字段：id/name/dept/deptDesc/deptFullPath/depts/personalPhoto
+/// 详情接口字段：businessWorkNo/emplId/workId/name/deptDesc/deptFullPath/deptId/avatar
+class YidaEmployee {
+  final String id; // 工号 P258583
+  final String name;
+  final String dept; // 部门简述（技术管理科）
+  final String deptFullPath; // 部门全路径（zh_CN）
+  final String deptId;
+  final String avatar;
+
+  const YidaEmployee({
+    required this.id,
+    required this.name,
+    required this.dept,
+    required this.deptFullPath,
+    required this.deptId,
+    required this.avatar,
+  });
+
+  factory YidaEmployee.fromSearch(Map v) {
+    final fp = v['deptFullPath'];
+    final full = fp is Map ? (fp['zh_CN'] ?? '').toString() : '';
+    final depts = v['depts'];
+    var deptId = '';
+    if (depts is List && depts.isNotEmpty && depts.first is Map) {
+      deptId = (depts.first['id'] ?? '').toString();
+    }
+    return YidaEmployee(
+      id: (v['id'] ?? '').toString(),
+      name: (v['name'] ?? '').toString(),
+      dept: (v['deptDesc'] ?? '').toString(),
+      deptFullPath: full.isEmpty ? (v['deptDesc'] ?? '').toString() : full,
+      deptId: deptId,
+      avatar: (v['personalPhoto'] ?? '').toString(),
+    );
+  }
+
+  factory YidaEmployee.fromInfo(Map v) {
+    final fp = v['deptFullPath'];
+    final full = fp is Map ? (fp['zh_CN'] ?? '').toString() : '';
+    return YidaEmployee(
+      id: (v['businessWorkNo'] ?? v['emplId'] ?? v['workId'] ?? '')
+          .toString(),
+      name: (v['name'] ?? '').toString(),
+      dept: (v['deptDesc'] ?? '').toString(),
+      deptFullPath: full.isEmpty ? (v['deptDesc'] ?? '').toString() : full,
+      deptId: (v['deptId'] ?? '').toString(),
+      avatar: (v['avatar'] ?? '').toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'dept': dept,
+        'deptFullPath': deptFullPath,
+        'deptId': deptId,
+        'avatar': avatar,
+      };
+
+  factory YidaEmployee.fromJson(Map<String, dynamic> m) => YidaEmployee(
+        id: (m['id'] ?? '').toString(),
+        name: (m['name'] ?? '').toString(),
+        dept: (m['dept'] ?? '').toString(),
+        deptFullPath: (m['deptFullPath'] ?? '').toString(),
+        deptId: (m['deptId'] ?? '').toString(),
+        avatar: (m['avatar'] ?? '').toString(),
+      );
+
+  String get display => name.isNotEmpty ? '$name（$id）' : id;
+}
+
+/// 上传到宜搭 OSS 后的图片，用于填充审批表单 imageField_mspsk6g7。
+/// 抓包实证（previewPublishedProcess 的 fieldData.value）：
+/// {name, previewUrl, downloadUrl, size, url, fileUuid}
+class UploadedImage {
+  final String name;
+  final String previewUrl;
+  final String downloadUrl;
+  final int size;
+  final String url;
+  final String fileUuid;
+
+  /// 本地文件路径，仅用于缩略图显示（不提交给宜搭表单）。
+  final String? localPath;
+
+  const UploadedImage({
+    required this.name,
+    required this.previewUrl,
+    required this.downloadUrl,
+    required this.size,
+    required this.url,
+    required this.fileUuid,
+    this.localPath,
+  });
+
+  /// 转成审批表单 ImageField 的 value 元素（键名严格对齐抓包）。
+  Map<String, dynamic> toFormValue() => {
+        'name': name,
+        'previewUrl': previewUrl,
+        'downloadUrl': downloadUrl,
+        'size': size,
+        'url': url,
+        'fileUuid': fileUuid,
+      };
+
+  Map<String, dynamic> toJson() => toFormValue();
+
+  factory UploadedImage.fromJson(Map<String, dynamic> m) => UploadedImage(
+        name: (m['name'] ?? '').toString(),
+        previewUrl: (m['previewUrl'] ?? '').toString(),
+        downloadUrl: (m['downloadUrl'] ?? '').toString(),
+        size: (m['size'] is int)
+            ? m['size'] as int
+            : int.tryParse((m['size'] ?? '0').toString()) ?? 0,
+        url: (m['url'] ?? '').toString(),
+        fileUuid: (m['fileUuid'] ?? '').toString(),
+      );
+}
+
+/// 发起审批所需的巡检上下文。
+class ApprovalRequest {
+  final String taskNo;
+  final String contractor;
+  final String formName; // 三段式完整表单名
+  final String cycle;
+  final int startTs;
+  final int endTs;
+  final String summary;
+  final int doneCount;
+  final int todoCount;
+  final String operatorNo; // 当前登录人工号（textField_mwkhaguu）
+  final bool needMonitor; // 是否需要选择班长
+  final YidaEmployee? monitor;
+  final YidaEmployee? supervisor;
+  /// 点检条目（用于填充审批表单的点检表 tableField_mspsk6g3）。
+  final List<XjItem> items;
+  /// 已上传的异常图片（填充审批表单 imageField_mspsk6g7）。
+  final List<UploadedImage> images;
+
+  const ApprovalRequest({
+    required this.taskNo,
+    required this.contractor,
+    required this.formName,
+    required this.cycle,
+    required this.startTs,
+    required this.endTs,
+    required this.summary,
+    required this.doneCount,
+    required this.todoCount,
+    required this.operatorNo,
+    required this.needMonitor,
+    this.monitor,
+    this.supervisor,
+    this.items = const <XjItem>[],
+    this.images = const <UploadedImage>[],
+  });
+
+  ApprovalRequest copyWith({
+    bool? needMonitor,
+    YidaEmployee? monitor,
+    YidaEmployee? supervisor,
+    bool clearMonitor = false,
+    bool clearSupervisor = false,
+  }) =>
+      ApprovalRequest(
+        taskNo: taskNo,
+        contractor: contractor,
+        formName: formName,
+        cycle: cycle,
+        startTs: startTs,
+        endTs: endTs,
+        summary: summary,
+        doneCount: doneCount,
+        todoCount: todoCount,
+        operatorNo: operatorNo,
+        needMonitor: needMonitor ?? this.needMonitor,
+        monitor: clearMonitor ? null : (monitor ?? this.monitor),
+        supervisor: clearSupervisor ? null : (supervisor ?? this.supervisor),
+        items: items,
+        images: images,
+      );
 }
 
 /// 一个巡检周期的时间区间（起止都按本地时间）。

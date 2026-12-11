@@ -113,4 +113,54 @@ class AppConfig {
 
   /// 每页条数（宜搭上限 100，代码里原用 50）。
   static const int pageSize = 50;
+
+  // ===== 审批流程（startInstance）=====
+  /// 流程实例接口根路径：与 formApiBase 不同，是 /{appType}/query/instance。
+  /// 抓包：POST /APP_BHM.../query/instance/startInstance.json
+  static const String instanceApiBase = 'https://$host/$appType/query/instance';
+
+  /// 人员服务接口根路径：**不带 /APP_xxx/ 前缀**，也不带 /dingtalk/web/。
+  /// 抓包：/query/userservice/searchUsersOrDepts.json、getUserInfos.json
+  static const String userServiceApiBase = 'https://$host/query/userservice';
+
+  /// 审批流程编码（抓包 startInstance 的 processCode）。
+  static const String processCode =
+      'TPROC--YRD66CC1YXHBQP7DJOTPQ7YR76QW3NXJ8K8XM0';
+
+  /// 审批流程表单字段（来自 getSchemaWithAllNavs.json 的 componentsTree）。
+  static const String flowTaskNoField = 'textField_msps6l9f'; // 巡检任务例行编号
+  static const String flowContractorField = 'radioField_msps6l9c'; // 承包商
+  static const String flowFormNameField = 'selectField_mswuggd8'; // 巡检单名称
+  static const String flowCycleField = 'radioField_msps6l9e'; // 巡检周期
+  static const String flowDateField = 'cascadeDateField_mspsk6g2'; // 日期区间
+  static const String flowStatField = 'textField_mt6neun1'; // 未完成/已完成统计
+  static const String flowSummaryField = 'textareaField_mt181q29'; // 异常摘要
+  static const String flowOperatorField = 'textField_mwkhaguu'; // 当前操作人工号（隐藏）
+  /// 是否需要选择班长（RadioField，**必填**，选项「是」/「否」）。
+  /// 宜搭联动公式 `#{radioField_mwy8bs81}=='是'` 时才显示下面两个成员字段。
+  static const String flowNeedMonitorField = 'radioField_mwy8bs81';
+  /// 班长选择（EmployeeField，multiple=false）。
+  static const String flowMonitorField = 'employeeField_mspu8d6d';
+  /// 主管选择（EmployeeField，multiple=false）。
+  static const String flowSupervisorField = 'employeeField_mspu8d6e';
+
+  /// 点检表（TableField tableField_mspsk6g3）子字段，来自成功提交的 startInstance。
+  static const String tableFieldId = 'tableField_mspsk6g3'; // 点检表
+  static const String cellContentField = 'textareaField_mspu8d6b'; // 点检内容
+  static const String cellResultField = 'radioField_mspsk6g5'; // 点检结果
+  static const String cellValueField = 'textField_mspsk6g8'; // 值
+  static const String cellRemarkField = 'textField_mspsk6g6'; // 备注
+  static const String cellStatusField = 'textareaField_mtjglojl'; // 巡检状态
+
+  /// 人员搜索分页大小。
+  static const int employeePageSize = 50;
+
+  // ===== 异常图片上传（抓包实证 2026-12-11）=====
+  /// 图片上传字段 ID（ImageField，multiple=true，maxFileSize=50MB，accept=image/*）。
+  static const String flowImageField = 'imageField_mspsk6g7';
+  /// 上传接口根路径：抓包均为 /query/...（根路径，无 APP_ 前缀、无 dingtalk/web）。
+  /// 抓包：/query/fileControl/canUpload.json、/query/attach/uploadCallBack.json
+  ///      /ossSign（同样在根路径）
+  static const String uploadApiBase = 'https://$host/query';
+  static const String ossSignUrl = 'https://$host/ossSign';
 }

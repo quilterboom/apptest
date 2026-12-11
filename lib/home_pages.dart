@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'approval_page.dart';
 import 'config.dart';
 import 'main.dart' show AuthGate; // 退出登录后回到登录门禁
 import 'offline_store.dart';
@@ -288,7 +291,11 @@ class _ContractorHomePageState extends State<ContractorHomePage> {
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
           onTap: () => Navigator.of(context).push(
-            MaterialPageRoute(builder: (_) => PlanPage(contractor: name)),
+            MaterialPageRoute(
+              builder: (_) => PlanPage(contractor: name),
+              // 打上路由名，审批成功后可直接 popUntil 回到巡检计划页。
+              settings: const RouteSettings(name: '/plan'),
+            ),
           ),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
@@ -352,10 +359,13 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
   List<PlanConfig> _configs = [];
   /// 正在查/建状态表记录并打开录入页，防重复点击。
   bool _opening = false;
-  String _filter = '全部';
+  /// 进入计划页默认只看「本期」，避免全年计划一次性铺满；
+  /// 需要看全年时用筛选栏切到「全部」。
+  String _filter = '本期';
   final int _year = DateTime.now().year;
 
-  static const List<String> _filters = ['全部', '未完成', '已完成', '本期'];
+  /// 「本期」放首位，默认选中项一眼可见。
+  static const List<String> _filters = ['本期', '未完成', '已完成', '全部'];
 
   @override
   void initState() {
@@ -543,6 +553,11 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
           const SizedBox(height: 6),
           Text('完成率 ${(rate * 100).toStringAsFixed(1)}%',
               style: const TextStyle(fontSize: 11, color: _kTextSub)),
+          if (_filter == '本期') ...[
+            const SizedBox(height: 4),
+            const Text('统计为全年数据；下方列表仅显示本期，切「全部」可查看全年',
+                style: TextStyle(fontSize: 10.5, color: _kTextSub)),
+          ],
         ],
       ),
     );
@@ -893,23 +908,38 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _buildEmpty() => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.inbox_outlined, size: 48, color: Colors.grey.shade300),
-              const SizedBox(height: 12),
-              const Text('暂无符合条件的巡检计划',
-                  style: TextStyle(color: _kTextSub, fontSize: 13)),
+  Widget _buildEmpty() {
+    final isCurrentEmpty = _filter == '本期';
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.inbox_outlined, size: 48, color: Colors.grey.shade300),
+            const SizedBox(height: 12),
+            Text(
+              isCurrentEmpty ? '当前周期内暂无巡检计划' : '暂无符合条件的巡检计划',
+              style: const TextStyle(color: _kTextSub, fontSize: 13),
+            ),
+            const SizedBox(height: 6),
+            Text('巡检单配置 ${_configs.length} 张 · 全年计划 ${_plans.length} 项',
+                style: const TextStyle(color: _kTextSub, fontSize: 11)),
+            if (isCurrentEmpty) ...[
               const SizedBox(height: 6),
-              Text('巡检单配置 ${_configs.length} 张',
-                  style: const TextStyle(color: _kTextSub, fontSize: 11)),
+              const Text('列表默认只显示本期，可切换查看全年',
+                  style: TextStyle(color: _kTextSub, fontSize: 11)),
+              const SizedBox(height: 14),
+              FilledButton(
+                onPressed: () => setState(() => _filter = '全部'),
+                child: const Text('查看全部计划'),
+              ),
             ],
-          ),
+          ],
         ),
-      );
+      ),
+    );
+  }
 
   Widget _buildError() => Center(
         child: Padding(
@@ -964,12 +994,26 @@ class _InspectionPageState extends State<InspectionPage> {
   int _pendingStatusCount = 0;
   List<XjItem> _allItems = [];
   List<XjItem> _visibleItems = [];
+  /// 已上传到宜搭 OSS 的异常图片（随审批一起提交）。
+  final List<UploadedImage> _uploadedImages = [];
+  bool _uploadingImage = false;
+
+  // ===== 点检表分页 =====
+  // 部分巡检单有几百条，一次性构建全部卡片会让 SingleChildScrollView 卡顿。
+  // 分页只影响「展示」，_results / 各 controller / 提交 / 统计仍按 _allItems 的全局索引。
+  int _page = 1;
+  int _pageSize = 20;
+  static const List<int> _pageSizes = [10, 20, 50, 100];
+
   final Map<int, String> _results = {};
   final Map<int, TextEditingController> _valueControllers = {};
   final Map<int, TextEditingController> _remarkControllers = {};
 
   bool _loadingItems = false;
   bool _submitting = false;
+  /// 点击「提交巡检」时的「正在校验数据」蒙版；校验是本地瞬时计算，
+  /// 盖蒙版保证用户能看到反馈，并防重复点击。
+  bool _submitChecking = false;
 
   // ===== 单行同步临时表（对齐 main.js onChange_suntable）=====
   // 改动先落本地队列 OfflineStore，防抖后尝试联网补传，成功才移除。
@@ -1105,6 +1149,7 @@ class _InspectionPageState extends State<InspectionPage> {
         setState(() {
           _allItems = merged;
           _visibleItems = merged;
+          _page = 1; // 数据整体刷新，回到第 1 页
         });
       }
     } catch (e) {
@@ -1120,6 +1165,7 @@ class _InspectionPageState extends State<InspectionPage> {
           setState(() {
             _allItems = cached;
             _visibleItems = cached;
+            _page = 1; // 离线缓存重建，同样回到第 1 页
             _offline = true;
             _error = null;
           });
@@ -1191,7 +1237,189 @@ class _InspectionPageState extends State<InspectionPage> {
               ];
               return fields.any((f) => f.toLowerCase().contains(key));
             }).toList();
+      // 过滤结果变了，回到第 1 页，避免停留在不存在的页码上。
+      _page = 1;
     });
+  }
+
+  // ===== 点检表分页：计算 / 翻页 / 控件 =====
+
+  /// 总页数（纯整数运算，避免 clamp 返回 num 的类型问题）。
+  int get _pageCount => _visibleItems.isEmpty
+      ? 1
+      : (_visibleItems.length + _pageSize - 1) ~/ _pageSize;
+
+  /// 修正后的当前页：数据变少时自动收敛到最后一页。
+  int get _currentPage {
+    if (_page < 1) return 1;
+    if (_page > _pageCount) return _pageCount;
+    return _page;
+  }
+
+  /// 当前页要渲染的点检项（保持 _allItems 里的原对象引用，
+  /// 这样 _allItems.indexOf(it) 仍能拿到正确的全局索引）。
+  List<XjItem> get _pageItems {
+    final s = (_currentPage - 1) * _pageSize;
+    if (s >= _visibleItems.length) return const <XjItem>[];
+    var e = s + _pageSize;
+    if (e > _visibleItems.length) e = _visibleItems.length;
+    return _visibleItems.sublist(s, e);
+  }
+
+  void _gotoPage(int p) {
+    final target = p < 1 ? 1 : (p > _pageCount ? _pageCount : p);
+    if (target == _currentPage) return;
+    setState(() => _page = target);
+  }
+
+  /// 切换每页条数时，尽量保持在「当前第一条」附近。
+  void _changePageSize(int size) {
+    if (size == _pageSize) return;
+    final firstIndex = (_currentPage - 1) * _pageSize;
+    setState(() {
+      _pageSize = size;
+      _page = firstIndex ~/ size + 1;
+    });
+  }
+
+  /// 点页码弹出输入框，几百条时可快速跳页。
+  Future<void> _jumpToPage() async {
+    final ctrl = TextEditingController(text: '$_currentPage');
+    final count = _pageCount;
+    final picked = await showDialog<int>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('跳转到页码'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          keyboardType: TextInputType.number,
+          decoration: InputDecoration(
+            hintText: '请输入 1 ~ $count 之间的页码',
+            border: const OutlineInputBorder(),
+            isDense: true,
+          ),
+          onSubmitted: (_) {
+            final v = int.tryParse(ctrl.text.trim());
+            Navigator.of(ctx).pop(v);
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              final v = int.tryParse(ctrl.text.trim());
+              Navigator.of(ctx).pop(v);
+            },
+            child: const Text('跳转'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    if (picked == null) return;
+    if (picked < 1 || picked > count) {
+      _showMsg('页码需在 1 ~ $count 之间');
+      return;
+    }
+    _gotoPage(picked);
+  }
+
+  Widget _pagerIcon(IconData icon, bool enabled, VoidCallback onTap) =>
+      IconButton(
+        onPressed: enabled ? onTap : null,
+        icon: Icon(icon, size: 20),
+        visualDensity: VisualDensity.compact,
+        constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+        padding: EdgeInsets.zero,
+      );
+
+  /// 分页条：表格上方和下方各放一个，翻页后视口位置不变也能看到新内容。
+  Widget _buildPager() {
+    if (_loadingItems) return const SizedBox.shrink();
+    final total = _visibleItems.length;
+    if (total == 0) return const SizedBox.shrink();
+    final page = _currentPage;
+    final count = _pageCount;
+    final from = (page - 1) * _pageSize + 1;
+    var to = page * _pageSize;
+    if (to > total) to = total;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _kLine),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text('共 $total 条 · 本页 $from-$to 条',
+                    style: const TextStyle(fontSize: 12, color: _kTextSub)),
+              ),
+              const Text('每页',
+                  style: TextStyle(fontSize: 11, color: _kTextSub)),
+              const SizedBox(width: 4),
+              DropdownButtonHideUnderline(
+                child: DropdownButton<int>(
+                  value: _pageSize,
+                  isDense: true,
+                  items: _pageSizes
+                      .map((s) => DropdownMenuItem<int>(
+                            value: s,
+                            child: Text('$s',
+                                style: const TextStyle(fontSize: 12)),
+                          ))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) _changePageSize(v);
+                  },
+                ),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              _pagerIcon(Icons.first_page, page > 1, () => _gotoPage(1)),
+              _pagerIcon(
+                  Icons.chevron_left, page > 1, () => _gotoPage(page - 1)),
+              Expanded(
+                child: InkWell(
+                  onTap: () => unawaited(_jumpToPage()),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text('第 $page / $count 页',
+                            style: const TextStyle(
+                                fontSize: 12.5, color: _kPrimary)),
+                        const SizedBox(width: 3),
+                        const Icon(Icons.expand_more,
+                            size: 14, color: _kPrimary),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              _pagerIcon(Icons.chevron_right, page < count,
+                  () => _gotoPage(page + 1)),
+              _pagerIcon(
+                  Icons.last_page, page < count, () => _gotoPage(count)),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   /// 构造一条本地队列 job（离线补传与即时写入共用同一份数据）。
@@ -1302,6 +1530,101 @@ class _InspectionPageState extends State<InspectionPage> {
     }
   }
 
+  /// 统计口径与 _buildItemStats 完全一致：本行选了点检结果，或历史数据
+  /// 已有结果/点检人/点检时间（XjItem.completed）即算完成。
+  ({int done, int todo}) _completion() {
+    final total = _allItems.length;
+    final done = List.generate(total, (i) {
+      return (_results[i] ?? '').isNotEmpty || _allItems[i].completed;
+    }).where((v) => v).length;
+    return (done: done, todo: total - done);
+  }
+
+  /// 未全部巡检完成时弹出提示（对齐用户要求「提示未完成巡检」）。
+  Future<void> _showIncompleteDialog(int todo, int total) async {
+    await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Row(
+            children: [
+              Icon(Icons.warning_amber_rounded, color: _kTodo, size: 22),
+              SizedBox(width: 8),
+              Text('未完成巡检'),
+            ],
+          ),
+          content: Text(
+            '本次共 $total 项点检内容，还有 $todo 项未完成巡检。\n'
+            '请完成全部巡检后再提交审批。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('返回继续巡检'),
+            ),
+          ],
+        ),
+    );
+  }
+
+  /// 选图并上传到宜搭 OSS（拍照 / 相册），成功后加入待提交列表。
+  Future<void> _pickImages(ImageSource source) async {
+    final api = _api;
+    if (api == null) {
+      _showMsg('尚未初始化完成，请稍后重试');
+      return;
+    }
+    if (_uploadingImage) return;
+    try {
+      final picker = ImagePicker();
+      final picked = await picker.pickImage(
+        source: source,
+        imageQuality: 85, // 压缩到 85%，单张上限 50MB（宜搭配置）
+      );
+      if (picked == null) return; // 用户取消
+
+      if (mounted) setState(() => _uploadingImage = true);
+      final uploaded = await api.uploadImage(picked);
+      if (!mounted) return;
+      setState(() => _uploadedImages.add(uploaded));
+      _showMsg('已上传：${uploaded.name}（共 ${_uploadedImages.length} 张）');
+    } catch (e) {
+      debugPrint('[Inspection] 图片上传失败: $e');
+      _showMsg('图片上传失败：$e');
+    } finally {
+      if (mounted) setState(() => _uploadingImage = false);
+    }
+  }
+
+  /// 点「图片上传」按钮：弹出拍照 / 相册选择。
+  void _onPickImagesTap() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.camera_alt_outlined),
+              title: const Text('拍照'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                unawaited(_pickImages(ImageSource.camera));
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.photo_library_outlined),
+              title: const Text('从相册选择'),
+              onTap: () {
+                Navigator.of(ctx).pop();
+                unawaited(_pickImages(ImageSource.gallery));
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Future<void> _submit() async {
     final api = _api;
     if (api == null) {
@@ -1312,27 +1635,74 @@ class _InspectionPageState extends State<InspectionPage> {
       _showMsg('暂无点检项可提交');
       return;
     }
-    setState(() => _submitting = true);
-    try {
-      // 提交前把所有行都写入本地队列（断网也不丢），再尝试联网补传。
-      // 已同步过的行会命中 7 字段条件走 update，不会重复新增。
-      _syncDebounce?.cancel();
-      for (var i = 0; i < _allItems.length; i++) {
-        final job = _buildJob(i);
-        if (job != null) await _store?.enqueueSync(job);
+
+    // 点击即盖「正在校验数据」蒙版：防重复点击 + 给即时反馈。
+    // 按钮 onPressed 已按 _submitting 置空，蒙版再兜一层 AbsorbPointer。
+    if (!mounted) return;
+    setState(() {
+      _submitting = true;
+      _submitChecking = true;
+    });
+    // 校验是本地瞬时计算，给蒙版一个最短展示时间，确保用户看得见。
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    if (!mounted) return;
+
+    // ① 提交前校验：必须全部巡检完成。
+    final c = _completion();
+    if (c.todo > 0) {
+      if (mounted) {
+        setState(() {
+          _submitChecking = false;
+          _submitting = false; // 未完成时也恢复按钮，避免卡在「提交中」
+        });
       }
-      _refreshOfflineState();
-      await _flushSync();
-      final left = _store?.pendingSyncCount ?? 0;
-      if (left > 0) {
-        _showMsg('已保存到本地，$left 条待联网后自动同步；审批流程提交需调用 startInstance。');
-      } else {
-        _showMsg('已保存 ${_allItems.length} 条巡检条目；审批流程提交需调用 startInstance。');
+      await _showIncompleteDialog(c.todo, _allItems.length);
+      return;
+    }
+    // 校验通过 → 撤掉校验蒙版，直接进入审批人选择。
+    // 注意：提交动作只做「校验完成度 + 发起审批」，不在此处改写任何点检数据。
+    // 点检数据的落库仍由录入时的 _queueSync（防抖 + 离线队列）负责。
+    if (mounted) setState(() => _submitChecking = false);
+
+    try {
+      // ② 弹出「选择审批人」界面，通过后由该页调用 startInstance 发起审批。
+      final parts = YidaApi.splitFormName(widget.plan.formName);
+      final formName = _fullFormName.isNotEmpty
+          ? _fullFormName
+          : '${parts.baseName}【${parts.powerStation}】'
+              '【${PlanCalendar.normalizeCycle(widget.plan.cycle)}】';
+      final request = ApprovalRequest(
+        taskNo: _taskNoController.text,
+        contractor: widget.contractor,
+        formName: formName,
+        cycle: widget.plan.cycle,
+        startTs: _startTs,
+        endTs: _endTs,
+        summary: _summaryController.text,
+        doneCount: c.done,
+        todoCount: c.todo,
+        operatorNo: _currentUser?.workNo ?? '',
+        needMonitor: false,
+        items: _allItems,
+        images: List<UploadedImage>.from(_uploadedImages),
+      );
+      final approved = await Navigator.of(context).push<bool>(
+        MaterialPageRoute(
+          builder: (_) => ApprovalPage(api: api, request: request),
+        ),
+      );
+      if (mounted && approved == true) {
+        _showMsg('审批已发起，${c.done} 项巡检数据已提交。');
       }
     } catch (e) {
       _showMsg('提交失败：$e');
     } finally {
-      if (mounted) setState(() => _submitting = false);
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _submitChecking = false;
+        });
+      }
     }
   }
 
@@ -1410,7 +1780,14 @@ class _InspectionPageState extends State<InspectionPage> {
         ],
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
+        padding: EdgeInsets.only(
+          left: 16,
+          top: 16,
+          right: 16,
+          // 底部预留系统导航栏（返回/主页/多任务）安全区，
+          // 避免滚到底时「提交巡检」按钮被快捷按钮遮住。
+          bottom: MediaQuery.of(context).viewPadding.bottom + 16,
+        ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1457,22 +1834,19 @@ class _InspectionPageState extends State<InspectionPage> {
                 borderRadius: BorderRadius.circular(8),
               ),
               child: const Text(
-                '备注：点检表默认不显示点检列表，请根据巡检表的备注进行搜索，展示点检列表后再进行巡检。',
+                '备注：点检项较多时，可用上方搜索框按备注筛选，或用下方分页切换查看；每页录入后会自动保存。',
                 style: TextStyle(fontSize: 12, color: Colors.black87),
               ),
             ),
             const SizedBox(height: 16),
             _label('点检表'),
+            _buildPager(),
+            const SizedBox(height: 8),
             _buildItemTable(),
+            const SizedBox(height: 8),
+            _buildPager(),
             const SizedBox(height: 20),
-            _label('异常图片上传'),
-            OutlinedButton.icon(
-              onPressed: () => _showMsg('图片上传功能待接入'),
-              icon: const Icon(Icons.image_outlined),
-              label: const Text('图片上传'),
-            ),
-            const Text('请在提交巡检表单后统一上传',
-                style: TextStyle(fontSize: 12, color: Colors.red)),
+            _buildImageSection(),
             const SizedBox(height: 16),
             _label('异常摘要'),
             TextField(
@@ -1494,6 +1868,8 @@ class _InspectionPageState extends State<InspectionPage> {
         ),
       ),
         ),
+        // 点击「提交巡检」先盖「正在校验数据」蒙版。
+        if (_submitChecking) const _SubmitCheckingOverlay(),
         // 手动「立即同步」期间盖住整页，防止重复点击并给出明确反馈。
         if (_showSyncOverlay) const _SyncingOverlay(),
       ],
@@ -1501,6 +1877,206 @@ class _InspectionPageState extends State<InspectionPage> {
   }
 
   /// 离线 / 待同步提示条：告知数据已存本地，联网后自动或手动补传。
+  /// 全屏预览已上传图片：本地大图优先，支持左右切换 / 点背景或关闭按钮退出。
+  void _previewImage(int initialIndex) {
+    if (_uploadedImages.isEmpty) return;
+    int index = initialIndex;
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black,
+      builder: (_) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final img = _uploadedImages[index];
+          final Widget bigImage = img.localPath != null
+              ? Image.file(File(img.localPath!), fit: BoxFit.contain)
+              : Image.network(
+                  img.previewUrl.startsWith('http')
+                      ? img.previewUrl
+                      : 'https://${AppConfig.host}${img.previewUrl}',
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => const Icon(
+                      Icons.broken_image_outlined,
+                      color: Colors.white,
+                      size: 64),
+                );
+          return Stack(
+            children: [
+              // 背景：点击任意空白处关闭（图片用 IgnorePointer 让点击穿透）。
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => Navigator.of(ctx).pop(),
+                  child: const SizedBox.expand(),
+                ),
+              ),
+              Positioned.fill(
+                child: IgnorePointer(child: Center(child: bigImage)),
+              ),
+              // 顶部：序号 + 关闭。
+              Positioned(
+                top: 40,
+                left: 0,
+                right: 0,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(left: 16),
+                      child: Text('${index + 1} / ${_uploadedImages.length}',
+                          style: const TextStyle(color: Colors.white, fontSize: 16)),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close, color: Colors.white, size: 28),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
+                ),
+              ),
+              // 左右切换（多张时）。
+              if (_uploadedImages.length > 1) ...[
+                Positioned(
+                  left: 8,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: GestureDetector(
+                      onTap: () => setDialogState(() =>
+                          index = (index - 1 + _uploadedImages.length) %
+                              _uploadedImages.length),
+                      child: Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: const BoxDecoration(
+                            color: Color(0x88000000), shape: BoxShape.circle),
+                        child: const Icon(Icons.chevron_left,
+                            color: Colors.white, size: 30),
+                      ),
+                    ),
+                  ),
+                ),
+                Positioned(
+                  right: 8,
+                  top: 0,
+                  bottom: 0,
+                  child: Center(
+                    child: GestureDetector(
+                      onTap: () => setDialogState(() =>
+                          index = (index + 1) % _uploadedImages.length),
+                      child: Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: const BoxDecoration(
+                            color: Color(0x88000000), shape: BoxShape.circle),
+                        child: const Icon(Icons.chevron_right,
+                            color: Colors.white, size: 30),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  /// 异常图片上传区：按钮 + 已上传缩略图（可点击预览、可删除）。
+  Widget _buildImageSection() => Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _label('异常图片上传'),
+          Row(
+            children: [
+              OutlinedButton.icon(
+                onPressed: _uploadingImage ? null : _onPickImagesTap,
+                icon: const Icon(Icons.image_outlined),
+                label: Text(_uploadingImage ? '上传中…' : '图片上传'),
+              ),
+              const SizedBox(width: 12),
+              if (_uploadingImage)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Text('已上传 ${_uploadedImages.length} 张',
+                    style: const TextStyle(fontSize: 12, color: _kTextSub)),
+            ],
+          ),
+          if (_uploadedImages.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (var i = 0; i < _uploadedImages.length; i++)
+                  Stack(
+                    children: [
+                      GestureDetector(
+                        onTap: () => _previewImage(i),
+                        child: ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        // 优先显示本地缩略图：previewUrl（/ossFileHandle）需要
+                        // 登录态 Cookie，Image.network 不带 Cookie 会被重定向到
+                        // 登录页（HTML），Flutter 解码 HTML 才报 DecodeException。
+                        child: _uploadedImages[i].localPath != null
+                            ? Image.file(
+                                File(_uploadedImages[i].localPath!),
+                                width: 72,
+                                height: 72,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => Container(
+                                  width: 72,
+                                  height: 72,
+                                  color: _kLine,
+                                  child: const Icon(Icons.broken_image_outlined,
+                                      color: _kTextSub),
+                                ),
+                              )
+                            : Image.network(
+                                _uploadedImages[i].previewUrl.startsWith('http')
+                                    ? _uploadedImages[i].previewUrl
+                                    : 'https://${AppConfig.host}${_uploadedImages[i].previewUrl}',
+                                width: 72,
+                                height: 72,
+                                fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => Container(
+                                  width: 72,
+                                  height: 72,
+                                  color: _kLine,
+                                  child: const Icon(Icons.broken_image_outlined,
+                                      color: _kTextSub),
+                                ),
+                              ),
+                        ),
+                      ),
+                      Positioned(
+                        top: 2,
+                        right: 2,
+                        child: GestureDetector(
+                          onTap: () =>
+                              setState(() => _uploadedImages.removeAt(i)),
+                          child: Container(
+                            decoration: const BoxDecoration(
+                              color: Color(0xCC000000),
+                              shape: BoxShape.circle,
+                            ),
+                            child: const Icon(Icons.close,
+                                size: 16, color: Colors.white),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 4),
+          const Text('异常图片会随审批表单一起提交',
+              style: TextStyle(fontSize: 12, color: _kTextSub)),
+        ],
+      );
+
   Widget _buildOfflineBanner() => Container(
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -1758,8 +2334,9 @@ class _InspectionPageState extends State<InspectionPage> {
         ),
       );
     }
+    // 只构建当前页的卡片；序号仍用 _allItems 的全局索引，分页不打断录入状态。
     return Column(
-      children: _visibleItems
+      children: _pageItems
           .map((it) => _buildItemCard(it, _allItems.indexOf(it)))
           .toList(),
     );
@@ -2037,6 +2614,60 @@ class _InspectionPageState extends State<InspectionPage> {
 
 /// 手动同步期间的「同步中」蒙版：不透明遮罩 + 转圈 + 文案，
 /// 用 AbsorbPointer 吞掉点击，防止同步过程中重复点击「立即同步」。
+/// 点击「提交巡检」时的全屏校验蒙版：校验数据完整性期间盖住整页，
+/// AbsorbPointer 吞掉点击防重复提交。文案与「同步中」区分。
+class _SubmitCheckingOverlay extends StatelessWidget {
+  const _SubmitCheckingOverlay();
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fill(
+      child: AbsorbPointer(
+        absorbing: true,
+        child: Container(
+          color: Colors.black.withValues(alpha: 0.42),
+          child: Center(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(16),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.12),
+                    blurRadius: 24,
+                    offset: const Offset(0, 8),
+                  ),
+                ],
+              ),
+              child: const Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  CircularProgressIndicator(strokeWidth: 2.6),
+                  SizedBox(height: 16),
+                  Text(
+                    '正在校验数据…',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF1D2129),
+                    ),
+                  ),
+                  SizedBox(height: 6),
+                  Text(
+                    '正在校验巡检完成情况，请稍候',
+                    style: TextStyle(fontSize: 12, color: Color(0xFF86909C)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _SyncingOverlay extends StatelessWidget {
   const _SyncingOverlay();
 
