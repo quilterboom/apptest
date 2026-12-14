@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -244,6 +245,13 @@ class YidaException implements Exception {
   String toString() => message;
 }
 
+/// 登录态失效专用异常：由 [YidaApi.onAuthExpired] 统一跳回登录界面。
+/// 各页面原有的 catch 仍会拿到友好文案，不会显示一长串 HTML/接口错误。
+class YidaAuthExpiredException extends YidaException {
+  YidaAuthExpiredException([String message = '登录状态已失效，请重新登录'])
+      : super(message);
+}
+
 /// 宜搭 API 客户端：用 WebView 提取并保存的 Cookie 直接请求后端接口。
 class YidaApi {
   YidaApi(this._prefs);
@@ -251,6 +259,73 @@ class YidaApi {
   final SharedPreferences _prefs;
   late final String _cookieHeader;
   late final String _csrfToken;
+
+  /// 登录态失效时的全局回调，由 main.dart 在 runApp 前注入：
+  /// 清本地票据 + WebView Cookie，再 pushAndRemoveUntil 回登录门禁。
+  static Future<void> Function()? onAuthExpired;
+  static bool _authExpiredFiring = false;
+
+  /// 只触发一次跳转：同一次失效往往有多个并发请求同时报错，
+  /// 用 microtask + flag 合并，避免连续 push 多个登录页。
+  static void _fireAuthExpired() {
+    if (_authExpiredFiring) return;
+    _authExpiredFiring = true;
+    unawaited(Future.microtask(() async {
+      try {
+        await YidaApi.onAuthExpired?.call();
+      } catch (e) {
+        debugPrint('[YidaApi] 登录态失效跳转失败: $e');
+      } finally {
+        _authExpiredFiring = false;
+      }
+    }));
+  }
+
+  /// 宜搭接口正常时永远返回 JSON；出现 401/403、被重定向到钉钉登录页、
+  /// 或返回登录页 HTML，都说明 Cookie 已过期/失效。
+  void _checkAuthResponse(http.Response resp, String path,
+      {bool allowHtml = false}) {
+    final code = resp.statusCode;
+    final body = resp.body;
+    final lower = body.toLowerCase();
+    final finalUrl = resp.request?.url.toString().toLowerCase() ?? '';
+    final toLoginPage = finalUrl.contains('login.dingtalk.com') ||
+        finalUrl.contains('passport') ||
+        finalUrl.contains('/login');
+    // allowHtml：该接口本来就返回 HTML（userInfoPage），只有「不含
+    // window.loginUser 且带钉钉登录页特征」才算失效，避免误杀正常页面。
+    final htmlPage = allowHtml
+        ? (!lower.contains('loginuser') &&
+            (lower.contains('login.dingtalk.com') ||
+                lower.contains('passport') ||
+                lower.contains('扫码登录') ||
+                lower.contains('账号密码登录')))
+        : (lower.contains('<html') ||
+            lower.contains('<!doctype') ||
+            (lower.contains('login') && lower.contains('dingtalk')));
+    if (code == 401 ||
+        code == 403 ||
+        toLoginPage ||
+        (htmlPage && !body.trimLeft().startsWith('{'))) {
+      YidaApi._fireAuthExpired();
+      throw YidaAuthExpiredException();
+    }
+  }
+
+  /// success=false 里区分「登录失效」与「业务参数错误」，避免误跳登录页。
+  static bool _isAuthError(String msg, String code, String body) {
+    final s = '$msg $code ${body.substring(0, body.length.clamp(0, 300))}'
+        .toLowerCase();
+    return s.contains('login failed') ||
+        s.contains('not login') ||
+        s.contains('未登录') ||
+        s.contains('登录失效') ||
+        s.contains('登录已失效') ||
+        s.contains('登录超时') ||
+        (s.contains('session') && s.contains('expir')) ||
+        s.contains('unauthorized') ||
+        (s.contains('csrf') && s.contains('invalid'));
+  }
 
   /// 从本地 Cookie 初始化。缺少关键 Cookie 时抛异常（需重新登录）。
   void init() {
@@ -266,11 +341,13 @@ class YidaApi {
     }
     final csrf = jar['c_csrf'] ?? jar['tianshu_csrf_token'];
     if (csrf == null || csrf.isEmpty) {
-      throw YidaException('未找到 CSRF Token，请重新登录');
+      YidaApi._fireAuthExpired();
+      throw YidaAuthExpiredException('登录状态已失效（缺少 CSRF Token），请重新登录');
     }
     if (!jar.containsKey('yida_user_cookie') ||
         !jar.containsKey('JSESSIONID')) {
-      throw YidaException('登录态不完整（缺少 yida_user_cookie / JSESSIONID），请重新登录');
+      YidaApi._fireAuthExpired();
+      throw YidaAuthExpiredException('登录状态不完整，请重新登录');
     }
     _csrfToken = csrf;
     _cookieHeader = jar.entries
@@ -297,6 +374,7 @@ class YidaApi {
       Uri.parse(AppConfig.userInfoPageUrl),
       headers: headers,
     );
+    _checkAuthResponse(resp, 'userInfoPage', allowHtml: true);
     final html = resp.body;
 
     String pick(String field) {
@@ -368,6 +446,7 @@ class YidaApi {
   ) async {
     final uri = _buildUri(path, params);
     final resp = await http.get(uri, headers: _headers);
+    _checkAuthResponse(resp, path);
     return _parse(resp.body, path);
   }
 
@@ -381,6 +460,7 @@ class YidaApi {
       headers: _headers,
       body: params,
     );
+    _checkAuthResponse(resp, path);
     return _parse(resp.body, path);
   }
 
@@ -389,13 +469,28 @@ class YidaApi {
     try {
       json = jsonDecode(body) as Map<String, dynamic>;
     } catch (_) {
-      throw YidaException('$path 返回非 JSON（可能登录态失效）：${body.substring(0, body.length.clamp(0, 120))}');
+      final head = body.substring(0, body.length.clamp(0, 200));
+      final lower = head.toLowerCase();
+      if (lower.contains('<html') ||
+          lower.contains('<!doctype') ||
+          lower.contains('login') ||
+          lower.contains('钉钉')) {
+        YidaApi._fireAuthExpired();
+        throw YidaAuthExpiredException();
+      }
+      throw YidaException('$path 返回非 JSON：$head');
     }
     if (json['success'] == false) {
       // 完整响应打到日志（UI 仍只显示 errorMsg，避免超长 SnackBar）。
       debugPrint('[YidaApi] $path success=false 完整响应: '
           '${body.substring(0, body.length.clamp(0, 2000))}');
-      throw YidaException('$path 失败：${json['errorMsg'] ?? '未知错误'}');
+      final msg = (json['errorMsg'] ?? '未知错误').toString();
+      final code = (json['errorCode'] ?? json['code'] ?? '').toString();
+      if (YidaApi._isAuthError(msg, code, body)) {
+        YidaApi._fireAuthExpired();
+        throw YidaAuthExpiredException();
+      }
+      throw YidaException('$path 失败：$msg');
     }
     return json;
   }
@@ -1159,6 +1254,7 @@ class YidaApi {
       ...params,
     });
     final resp = await http.get(uri, headers: _headers);
+    _checkAuthResponse(resp, u.pathSegments.last);
     return _parse(resp.body, u.pathSegments.last);
   }
 
@@ -1175,6 +1271,7 @@ class YidaApi {
       '_csrf_token': _csrfToken,
       ...params,
     });
+    _checkAuthResponse(resp, u.pathSegments.last);
     return _parse(resp.body, u.pathSegments.last);
   }
 

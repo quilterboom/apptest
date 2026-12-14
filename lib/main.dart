@@ -8,9 +8,49 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'config.dart';
 import 'home_pages.dart';
 import 'offline_store.dart';
+import 'yida_api.dart';
+
+/// 全局导航句柄：API 层检测到登录态失效时，无 context 也能跳回登录门禁。
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
+
+/// 登录态失效统一处理：清票据（含 WebView Cookie）→ 回到登录界面。
+/// 不清离线缓存与待同步队列，重新登录后仍会补传本地录入的数据。
+Future<void> handleAuthExpired() async {
+  final prefs = await SharedPreferences.getInstance();
+  final csrf = prefs.getString('${AppConfig.cookieKeyPrefix}c_csrf') ??
+      prefs.getString('${AppConfig.cookieKeyPrefix}tianshu_csrf_token');
+  // Cookie 已清空说明已处理过（多个并发请求会同时报失效），避免重复跳转。
+  if (csrf == null || csrf.isEmpty) return;
+  final keys = prefs
+      .getKeys()
+      .where((k) => k.startsWith(AppConfig.cookieKeyPrefix))
+      .toList();
+  for (final k in keys) {
+    await prefs.remove(k);
+  }
+  // WebView 里还留着旧票据时必须一起清，否则重新登录会立刻「再次登录成功」。
+  try {
+    await WebViewCookieManager().clearCookies();
+  } catch (e) {
+    debugPrint('[Auth] 清理 WebView Cookie 失败: $e');
+  }
+  final nav = appNavigatorKey.currentState;
+  if (nav == null) return;
+  final ctx = appNavigatorKey.currentContext;
+  final messenger = ctx == null ? null : ScaffoldMessenger.maybeOf(ctx);
+  messenger?.clearSnackBars();
+  nav.pushAndRemoveUntil(
+    MaterialPageRoute(builder: (_) => const AuthGate()),
+    (_) => false,
+  );
+  messenger?.showSnackBar(
+    const SnackBar(content: Text('登录状态已失效，请重新登录')),
+  );
+}
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  YidaApi.onAuthExpired = handleAuthExpired;
   _startOfflineAutoSync();
   runApp(const MyApp());
 }
@@ -36,6 +76,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: appNavigatorKey,
       title: '数字化巡检单',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(

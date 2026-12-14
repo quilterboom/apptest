@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 
 import 'approval_page.dart';
 import 'config.dart';
@@ -42,6 +43,12 @@ Future<void> _logout(BuildContext context) async {
   }
   // 退出登录时清空离线缓存与待同步队列，避免换账号后串数据。
   await OfflineStore(prefs).clearAll();
+  // 同步清 WebView 内的旧票据，否则下次点「登录」会直接读到旧 Cookie 自动通过。
+  try {
+    await WebViewCookieManager().clearCookies();
+  } catch (e) {
+    debugPrint('[Logout] 清理 WebView Cookie 失败: $e');
+  }
   if (!context.mounted) return;
   Navigator.of(context).pushAndRemoveUntil(
     MaterialPageRoute(builder: (_) => const AuthGate()),
