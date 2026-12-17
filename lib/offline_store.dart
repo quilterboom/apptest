@@ -58,10 +58,19 @@ class OfflineStore {
   }
 
   // ===== 当前用户 =====
-  Future<void> saveUser(YidaUser u) => _prefs.setString(
-        _kUser,
-        jsonEncode({'name': u.name, 'workNo': u.workNo, 'dept': u.dept}),
-      );
+  Future<void> saveUser(YidaUser u) async {
+    // 🔒 换账号登录时清空上一账号的离线缓存与待同步队列，避免读到他人点检数据、
+    // 或以新身份补传旧账号的 job。同账号重新登录（登录态失效重登）workNo 不变，
+    // 数据保留以便续传未完成的录入。
+    final old = loadUser();
+    if (old != null && old.workNo.isNotEmpty && old.workNo != u.workNo) {
+      await clearAll();
+    }
+    await _prefs.setString(
+      _kUser,
+      jsonEncode({'name': u.name, 'workNo': u.workNo, 'dept': u.dept}),
+    );
+  }
 
   YidaUser? loadUser() {
     final s = _prefs.getString(_kUser);

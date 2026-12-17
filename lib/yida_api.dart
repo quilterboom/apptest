@@ -9,6 +9,7 @@ import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'config.dart';
+import 'secure_cookie_store.dart';
 
 /// 巡检计划配置表的一条记录：某个承包商名下的「巡检单 + 周期」。
 class PlanConfig {
@@ -158,17 +159,22 @@ class XjItem {
   final Map<String, dynamic> data;
   final String formInstId; // 临时表记录 ID；原始表行为空
   final String seqText; // 多行拼接的序号/位置/标准描述
+  /// 是否来自临时表（已录入的巡检条目）。原始表是点检标准定义，
+  /// 即使有 formInstId 也绝不能删除；只有临时表记录允许执行删除。
+  final bool fromTemp;
 
   XjItem({
     required this.data,
     required this.formInstId,
     required this.seqText,
+    this.fromTemp = false,
   });
 
   Map<String, dynamic> toJson() => {
         'data': data,
         'formInstId': formInstId,
         'seqText': seqText,
+        'fromTemp': fromTemp,
       };
 
   factory XjItem.fromJson(Map<String, dynamic> m) => XjItem(
@@ -177,6 +183,7 @@ class XjItem {
             : <String, dynamic>{},
         formInstId: (m['formInstId'] ?? '').toString(),
         seqText: (m['seqText'] ?? '').toString(),
+        fromTemp: m['fromTemp'] == true,
       );
 
   String get location => (data['textField_2p3w11z'] ?? '').toString();
@@ -254,9 +261,9 @@ class YidaAuthExpiredException extends YidaException {
 
 /// 宜搭 API 客户端：用 WebView 提取并保存的 Cookie 直接请求后端接口。
 class YidaApi {
-  YidaApi(this._prefs);
+  /// 兼容旧调用点：票据改由 [SecureCookieStore] 管理，构造参数仅占位。
+  YidaApi([SharedPreferences? unusedPrefs]);
 
-  final SharedPreferences _prefs;
   late final String _cookieHeader;
   late final String _csrfToken;
 
@@ -314,7 +321,9 @@ class YidaApi {
 
   /// success=false 里区分「登录失效」与「业务参数错误」，避免误跳登录页。
   static bool _isAuthError(String msg, String code, String body) {
-    final s = '$msg $code ${body.substring(0, body.length.clamp(0, 300))}'
+    // 扫描更长的响应体：登录失效提示可能藏在靠后位置（如 JSON errorMsg 深处），
+    // 只看前 300 字符会漏判。2000 字符覆盖绝大多数响应且不至于扫超长 HTML。
+    final s = '$msg $code ${body.substring(0, body.length.clamp(0, 2000))}'
         .toLowerCase();
     return s.contains('login failed') ||
         s.contains('not login') ||
@@ -327,18 +336,28 @@ class YidaApi {
         (s.contains('csrf') && s.contains('invalid'));
   }
 
+  /// 判定重复数据的组合键字段（与 mergeItems 的临时表匹配键一致）。
+  static const List<String> duplicateKeyFields = [
+    'textField_14hpgba',
+    'textField_2p3w11z',
+    'textField_zaan3gp',
+    'textField_83qomil',
+    'textField_u9y4z3n',
+    'textField_tasvv4i',
+  ];
+
+  /// 重复项分组键：6 个标准字段 trim 后 JSON 编码。
+  static String duplicateKey(XjItem it) => jsonEncode(
+        duplicateKeyFields
+            .map((k) => (it.data[k] ?? '').toString().trim())
+            .toList(),
+      );
+
   /// 从本地 Cookie 初始化。缺少关键 Cookie 时抛异常（需重新登录）。
   void init() {
-    final jar = <String, String>{};
-    // 全量读取：登录时从 WebView 存下什么就发什么，不再按白名单挑。
-    for (final key in _prefs.getKeys()) {
-      if (!key.startsWith(AppConfig.cookieKeyPrefix)) continue;
-      final name = key.substring(AppConfig.cookieKeyPrefix.length);
-      final value = _prefs.getString(key);
-      if (name.isNotEmpty && value != null && value.isNotEmpty) {
-        jar[name] = value;
-      }
-    }
+    // 持久化的是 Keystore 密文；明文只在 SecureCookieStore 内存快照里。
+    // main() 里已 await load()，这里同步读取即可。
+    final jar = SecureCookieStore.instance.snapshot;
     final csrf = jar['c_csrf'] ?? jar['tianshu_csrf_token'];
     if (csrf == null || csrf.isEmpty) {
       YidaApi._fireAuthExpired();
@@ -354,15 +373,8 @@ class YidaApi {
         .map((e) => '${e.key}=${e.value}')
         .join('; ');
 
-    // 诊断日志：只打印字段名，绝不打印票据值。
-    print('[YidaApi] 实际发送 ${jar.length} 个 Cookie：${jar.keys.toList()}');
-    final missing = AppConfig.wantedCookies.difference(jar.keys.toSet());
-    if (missing.isNotEmpty) print('[YidaApi] 参考清单缺项：$missing');
-    final risk = const {'due', 'tfstk', 'tianshu_corp_user', 'tianshu_app_type'}
-        .difference(jar.keys.toSet());
-    if (risk.isNotEmpty) {
-      print('[YidaApi] 警告：缺少 $risk，若接口仍 LOGIN FAILED 请退出后重新登录');
-    }
+    // 只打印数量：票据名清单本身也能用于关联账号，不进 logcat。
+    debugPrint('[YidaApi] 已载入票据 ${jar.length} 项');
   }
 
   /// 从宜搭页面内嵌的 window.loginUser 解析当前登录用户（姓名/工号/部门）。
@@ -399,7 +411,7 @@ class YidaApi {
       if (jarWorkNo.isNotEmpty) workNo = jarWorkNo;
     }
 
-    debugPrint('[YidaApi] 当前用户: name=$name workNo=$workNo dept=$dept');
+    debugPrint('[YidaApi] 当前用户解析完成: ${name.isNotEmpty || workNo.isNotEmpty}');
     return YidaUser(name: name, workNo: workNo, dept: dept);
   }
 
@@ -481,11 +493,11 @@ class YidaApi {
       throw YidaException('$path 返回非 JSON：$head');
     }
     if (json['success'] == false) {
-      // 完整响应打到日志（UI 仍只显示 errorMsg，避免超长 SnackBar）。
-      debugPrint('[YidaApi] $path success=false 完整响应: '
-          '${body.substring(0, body.length.clamp(0, 2000))}');
       final msg = (json['errorMsg'] ?? '未知错误').toString();
       final code = (json['errorCode'] ?? json['code'] ?? '').toString();
+      // 只记错误码与业务文案，完整响应里可能回显票据/业务数据，不进 logcat。
+      debugPrint('[YidaApi] $path success=false code=$code '
+          'msg=${msg.substring(0, msg.length.clamp(0, 80))}');
       if (YidaApi._isAuthError(msg, code, body)) {
         YidaApi._fireAuthExpired();
         throw YidaAuthExpiredException();
@@ -690,7 +702,7 @@ class YidaApi {
       AppConfig.statusStartField: s,
       AppConfig.statusEndField: e,
     };
-    debugPrint('[YidaApi] 状态表 5 字段查询=${jsonEncode(search)}');
+    debugPrint('[YidaApi] 状态表查询字段数=${search.length}');
 
     XjStatus? hitOf(List<Map<String, dynamic>> list) => matchStatus(
           list
@@ -926,7 +938,7 @@ class YidaApi {
       if (xjNum.isNotEmpty) {
         searchFields['textField_msps6l9f'] = xjNum;
       }
-      debugPrint('[YidaApi] 临时表请求 searchFieldJson=${jsonEncode(searchFields)}');
+      debugPrint('[YidaApi] 临时表查询字段数=${searchFields.length}');
 
       final rows = await _fetchAllRows(AppConfig.tempFormUuid, searchFields);
       totalRows += rows.length;
@@ -945,6 +957,7 @@ class YidaApi {
           data: item.data,
           formInstId: id,
           seqText: item.seqText,
+          fromTemp: true,
         ));
       }
     }
@@ -984,17 +997,7 @@ class YidaApi {
   ///    - 原始表没有对应条目 → 也追加进结果，避免已完成记录丢失；
   /// 3. 临时表中「未完成」的条目不覆盖原始表。
   List<XjItem> mergeItems(List<XjItem> raw, List<XjItem> temp) {
-    const keys = [
-      'textField_14hpgba',
-      'textField_2p3w11z',
-      'textField_zaan3gp',
-      'textField_83qomil',
-      'textField_u9y4z3n',
-      'textField_tasvv4i',
-    ];
-    String keyOf(XjItem it) => jsonEncode(
-          keys.map((k) => (it.data[k] ?? '').toString().trim()).toList(),
-        );
+    String keyOf(XjItem it) => duplicateKey(it);
 
     // 临时表里已完成的条目按匹配键分组；同一个键保留信息最全的一条。
     final doneTemp = <String, XjItem>{};
@@ -1103,6 +1106,18 @@ class YidaApi {
     });
   }
 
+  /// 删除一条表单实例（宜搭跨应用数据源 API `/v1/form/deleteFormData.json`）。
+  /// 用于多人同时录入产生重复临时表记录时的手动清理；
+  /// 走 _post 通道，自动带 Cookie / _csrf_token 并复用登录失效检测。
+  Future<void> deleteFormData(String formInstId) async {
+    // 🔴 只删临时表录入记录。原始表是点检标准定义（所有承包商/周期共用），
+    // 绝不提供删除入口，故这里固定用 tempFormUuid，不接受外部传入 formUuid。
+    await _post('deleteFormData.json', {
+      'formInstId': formInstId,
+      'formUuid': AppConfig.tempFormUuid,
+    });
+  }
+
   /// 对齐 main.js onChange_suntable 的 getzcxjdatacount：
   /// 按 7 字段在临时表匹配，命中返回第一条 formInstId，否则 null。
   /// ⚠️ 巡检编号用的是「巡检任务例行编号」textField_msps6l9f（= 状态表 textField_mt3xua9w）。
@@ -1160,7 +1175,7 @@ class YidaApi {
       // 巡检任务例行编号
       'textField_msps6l9f': taskNo,
     };
-    debugPrint('[YidaApi] 临时表 7 字段匹配=${jsonEncode(match)}');
+    debugPrint('[YidaApi] 临时表匹配字段数=${match.length}');
     final instId = await findTempInstId(match);
 
     // 对齐 JS 1584~1590 / 1638~1640：无论改的是结果/值/备注，都写这 6 字段。
@@ -1279,7 +1294,9 @@ class YidaApi {
   /// 前 8 位秒级时间戳 + 16 位随机数，如 6B1B8A69D6C2B53933D77A30）。
   static String _newObjectId() {
     final ts = DateTime.now().millisecondsSinceEpoch ~/ 1000;
-    final rnd = Random();
+    // 安全随机：objectName / ossRequestId 会进附件路径，用可预测的 Random()
+    // 会让附件路径可枚举，改用密码学安全的 Random.secure()。
+    final rnd = Random.secure();
     final buf = StringBuffer(ts.toRadixString(16).padLeft(8, '0'));
     for (var i = 0; i < 8; i++) {
       buf.write(rnd.nextInt(256).toRadixString(16).padLeft(2, '0'));
@@ -1362,6 +1379,15 @@ class YidaApi {
     final downloadUrl = (sign['downloadUrl'] ?? '').toString();
     if (host.isEmpty || policy.isEmpty || signature.isEmpty) {
       throw YidaException('ossSign 签名不完整，无法上传');
+    }
+    // ⚠️ 安全校验：上传地址由服务端 ossSign 返回，若不校验会把 policy/签名/图片
+    // 直接发到任意地址（服务端可控上传目标）。这里强制 https + 阿里云 OSS 域名。
+    final ossUri = Uri.tryParse(host);
+    if (ossUri == null ||
+        ossUri.scheme != 'https' ||
+        ossUri.host.isEmpty ||
+        !ossUri.host.endsWith('.aliyuncs.com')) {
+      throw YidaException('ossSign 返回非预期上传地址，已拒绝上传');
     }
 
     debugPrint('[YidaApi] 上传图片 name=$name size=$size mime=$mime');
@@ -1648,7 +1674,9 @@ class YidaApi {
           req.operatorNo),
     ];
     final formDataJson = jsonEncode(fields);
-    debugPrint('[YidaApi] startInstance 请求 formData=$formDataJson');
+    // 绝不打印 formDataJson：里面是工号、点检内容、异常摘要等完整业务数据。
+    debugPrint('[YidaApi] startInstance 字段数=${fields.length} '
+        '点检行=${req.items.length} 图片=${req.images.length}');
     final json = await _postAbs(
       '${AppConfig.instanceApiBase}/startInstance.json',
       {
@@ -1662,9 +1690,8 @@ class YidaApi {
     );
     final c = json['content'];
     final id = c is Map ? (c['formInstId'] ?? '').toString() : '';
-    debugPrint('[YidaApi] 审批流程已发起 formInstId=$id '
-        'needMonitor=${req.needMonitor} '
-        'monitor=${req.monitor?.id ?? '-'} supervisor=${req.supervisor?.id ?? '-'}');
+    debugPrint('[YidaApi] 审批流程已发起: ${id.isNotEmpty} '
+        'needMonitor=${req.needMonitor}');
     return id;
   }
 }

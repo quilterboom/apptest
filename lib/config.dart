@@ -24,6 +24,19 @@ class AppConfig {
   static const String processFormUuid =
       'FORM-CBD57A99BE1244DAA1245361DFAC2F46KDRV'; // 审批流程表单
 
+  /// 钉钉企业 ID 与免登码。
+  /// ⚠️ 客户端无法根治硬编码泄露：这两个值必然随 APK 分发，反编译可得。
+  /// 编译时可用 --dart-define=YIDA_CORPID=xxx --dart-define=YIDA_DTCODE=yyy 覆盖，
+  /// 使值不进源码仓库（但仍在二进制内）；真正的管控应在服务端做限流与审计。
+  static const String corpId = String.fromEnvironment(
+    'YIDA_CORPID',
+    defaultValue: 'dingfb48100d0e532caa24f2f5cc6abecb85',
+  );
+  static const String dtCode = String.fromEnvironment(
+    'YIDA_DTCODE',
+    defaultValue: '5ebd84a2e6ca3e758fd3aa196c259a01',
+  );
+
   /// 登录入口链接（首页「登录」按钮点击后，WebView 加载此巡检应用链接）。
   /// 带 corpid / dtcode 免登参数，未登录时会 302 到钉钉统一身份认证页，
   /// 支持扫码登录与「使用 App 授权快速登录」（拉起钉钉 App）。
@@ -31,8 +44,8 @@ class AppConfig {
       'https://$host/$appType/admin/'
       'FORM-CBD57A99BE1244DAA1245361DFAC2F46KDRV'
       '?viewUuid=VIEW-F418B5B4C02149278E2545A53128F462'
-      '&corpid=dingfb48100d0e532caa24f2f5cc6abecb85'
-      '&dtcode=5ebd84a2e6ca3e758fd3aa196c259a01';
+      '&corpid=$corpId'
+      '&dtcode=$dtCode';
 
   /// 原生 HTTP 接口使用的 Referer。
   /// 与抓包中成功请求的 referer 一致（浏览器发的是 /preview/...，不是 /admin/...）。

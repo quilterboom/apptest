@@ -10,6 +10,7 @@ import 'approval_page.dart';
 import 'config.dart';
 import 'main.dart' show AuthGate; // 退出登录后回到登录门禁
 import 'offline_store.dart';
+import 'secure_cookie_store.dart';
 import 'yida_api.dart';
 
 /// 主题色（与 main.dart 的 ColorScheme seed 一致）。
@@ -33,14 +34,9 @@ const List<Color> _kAvatarColors = [
 
 /// 退出登录：清掉本地 Cookie，回到登录门禁。
 Future<void> _logout(BuildContext context) async {
+  // 票据统一由 SecureCookieStore 清（内存 + Keystore 密文持久化）。
+  await SecureCookieStore.instance.clear();
   final prefs = await SharedPreferences.getInstance();
-  final keys = prefs
-      .getKeys()
-      .where((k) => k.startsWith(AppConfig.cookieKeyPrefix))
-      .toList();
-  for (final k in keys) {
-    await prefs.remove(k);
-  }
   // 退出登录时清空离线缓存与待同步队列，避免换账号后串数据。
   await OfflineStore(prefs).clearAll();
   // 同步清 WebView 内的旧票据，否则下次点「登录」会直接读到旧 Cookie 自动通过。
@@ -1001,6 +997,12 @@ class _InspectionPageState extends State<InspectionPage> {
   int _pendingStatusCount = 0;
   List<XjItem> _allItems = [];
   List<XjItem> _visibleItems = [];
+  /// 点检表状态过滤：巡检数=全部 / 已完成 / 未完成（点统计卡片切换）。
+  String _itemFilter = '全部';
+  /// 删除进行中（蒙版防重复点击）。
+  bool _deleting = false;
+  /// 删除/重置蒙版文案：批量清理显示「删除重复数据」，重置显示「重置该点检项」。
+  String _deleteOverlayText = '正在删除重复数据…';
   /// 已上传到宜搭 OSS 的异常图片（随审批一起提交）。
   final List<UploadedImage> _uploadedImages = [];
   bool _uploadingImage = false;
@@ -1155,7 +1157,7 @@ class _InspectionPageState extends State<InspectionPage> {
       if (mounted) {
         setState(() {
           _allItems = merged;
-          _visibleItems = merged;
+          _visibleItems = _filteredItems(); // 保留当前状态筛选与搜索关键字
           _page = 1; // 数据整体刷新，回到第 1 页
         });
       }
@@ -1171,7 +1173,7 @@ class _InspectionPageState extends State<InspectionPage> {
         if (mounted) {
           setState(() {
             _allItems = cached;
-            _visibleItems = cached;
+            _visibleItems = _filteredItems();
             _page = 1; // 离线缓存重建，同样回到第 1 页
             _offline = true;
             _error = null;
@@ -1221,32 +1223,52 @@ class _InspectionPageState extends State<InspectionPage> {
     }
   }
 
-  void _onSearch(String keyword) {
+  /// 统计口径：本行选了点检结果，或历史数据已完成（与统计卡片一致）。
+  bool _isDone(XjItem it) {
+    final idx = _allItems.indexOf(it);
+    return (_results[idx] ?? '').isNotEmpty || it.completed;
+  }
+
+  /// 综合「状态过滤 + 搜索关键字」生成展示列表（纯函数，不 setState）。
+  List<XjItem> _filteredItems() {
     // 大小写不敏感 + 多字段模糊匹配（位置/描述/标准/系统/方式/结果/值/备注）。
-    final key = keyword.trim().toLowerCase();
+    final key = _searchController.text.trim().toLowerCase();
+    return _allItems.where((it) {
+      if (_itemFilter == '已完成' && !_isDone(it)) return false;
+      if (_itemFilter == '未完成' && _isDone(it)) return false;
+      if (key.isEmpty) return true;
+      final fields = [
+        it.seqText,
+        it.location,
+        it.description,
+        it.standard,
+        it.system,
+        it.method,
+        it.result,
+        it.value,
+        it.remark,
+        it.person,
+        it.personNo,
+        it.inspectTime,
+      ];
+      return fields.any((f) => f.toLowerCase().contains(key));
+    }).toList();
+  }
+
+  void _applyItemFilter() {
     setState(() {
-      _visibleItems = key.isEmpty
-          ? _allItems
-          : _allItems.where((it) {
-              final fields = [
-                it.seqText,
-                it.location,
-                it.description,
-                it.standard,
-                it.system,
-                it.method,
-                it.result,
-                it.value,
-                it.remark,
-                it.person,
-                it.personNo,
-                it.inspectTime,
-              ];
-              return fields.any((f) => f.toLowerCase().contains(key));
-            }).toList();
+      _visibleItems = _filteredItems();
       // 过滤结果变了，回到第 1 页，避免停留在不存在的页码上。
       _page = 1;
     });
+  }
+
+  void _onSearch(String _) => _applyItemFilter();
+
+  /// 点统计卡片切换状态：「巡检数」= 全部，「已完成」/「未完成」= 对应子集。
+  void _setItemFilter(String f) {
+    _itemFilter = f;
+    _applyItemFilter();
   }
 
   // ===== 点检表分页：计算 / 翻页 / 控件 =====
@@ -1764,6 +1786,300 @@ class _InspectionPageState extends State<InspectionPage> {
             '${error == null ? '' : '（$error）'}');
   }
 
+  // ===== 重复数据清理（多人同时录入会在临时表产生多条相同记录）=====
+
+  /// 重复判定：按 6 个标准字段分组；只统计临时表记录，
+  /// 原始表是点检标准定义（即便 formInstId 非空）也不能删。
+  List<List<int>> _duplicateGroups() {
+    final groups = <String, List<int>>{};
+    for (var i = 0; i < _allItems.length; i++) {
+      final it = _allItems[i];
+      if (!it.fromTemp || it.formInstId.isEmpty) continue;
+      groups.putIfAbsent(YidaApi.duplicateKey(it), () => <int>[]).add(i);
+    }
+    return groups.values.where((g) => g.length > 1).toList();
+  }
+
+  /// 信息完整度：结果/值/备注/点检人/工号/时间的总长度，用于默认保留最全一条。
+  int _richness(XjItem it) => [
+        it.result,
+        it.value,
+        it.remark,
+        it.person,
+        it.personNo,
+        it.inspectTime,
+      ].fold<int>(0, (n, s) => n + s.length);
+
+  /// 重复项对话框：列出疑似重复组，默认勾选「保留信息最全一条」之外的条目。
+  Future<void> _showDuplicateDialog() async {
+    final groups = _duplicateGroups();
+    if (groups.isEmpty) {
+      _showMsg('未发现重复的点检数据');
+      return;
+    }
+    final checked = <int>{};
+    for (final g in groups) {
+      var keep = g.first;
+      for (final i in g) {
+        if (_richness(_allItems[i]) > _richness(_allItems[keep])) keep = i;
+      }
+      for (final i in g) {
+        if (i != keep) checked.add(i);
+      }
+    }
+    final total = groups.fold<int>(0, (n, g) => n + g.length);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('清理重复点检数据'),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.55),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '发现 ${groups.length} 组重复（共 $total 条）。'
+                      '已默认勾选多余项，每组保留信息最完整的一条；可自行调整。'
+                      '删除会同步删除宜搭临时表记录，不可恢复。',
+                      style: const TextStyle(fontSize: 12, color: _kTextSub),
+                    ),
+                    for (final g in groups) ...[
+                      const Divider(),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          '${_allItems[g.first].location} · '
+                          '${_allItems[g.first].description}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12.5, fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                      for (final i in g)
+                        CheckboxListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: checked.contains(i),
+                          onChanged: (v) => setDialogState(() {
+                            if (v == true) {
+                              checked.add(i);
+                            } else {
+                              checked.remove(i);
+                            }
+                          }),
+                          title: Text('序号 ${i + 1} · ${_allItems[i].formInstId}',
+                              style: const TextStyle(fontSize: 11)),
+                          subtitle: Text(
+                            _allItems[i].result.isNotEmpty
+                                ? '结果:${_allItems[i].result} 值:${_allItems[i].value}'
+                                : '未点检',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 10.5),
+                          ),
+                        ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: checked.isEmpty
+                  ? null
+                  : () async {
+                      Navigator.of(ctx).pop();
+                      final list = checked.toList()..sort();
+                      await _deleteItems(list);
+                    },
+              child: Text('删除选中 ${checked.length} 条'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 单条重置确认（卡片右上角重置按钮）：
+  /// 删除临时表该条录入记录，让该点检项回到「未巡检」状态。
+  Future<void> _confirmResetOne(XjItem it) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重置该点检项'),
+        content: Text(
+          '确认将该点检项重置为「未巡检」状态吗？\n'
+          '将删除宜搭临时表中这条录入记录（ID：${it.formInstId}），'
+          '并清除本机录入值与待同步数据。\n'
+          '此操作不可恢复，重置后需重新点检。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('重置'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) await _resetItem(it);
+  }
+
+  /// 重置单条：删除临时表录入记录 + 清本机待同步 job + 重新拉取。
+  /// 重新拉取后 mergeItems 会用原始表标准定义替代已删除的临时表记录，
+  /// 该点检项随之显示为「未巡检」（原始表标准定义，绝不会被删除）。
+  Future<void> _resetItem(XjItem it) async {
+    if (_deleting) return;
+    final api = _api;
+    if (api == null || _offline) {
+      _showMsg('当前离线，请联网后再重置');
+      return;
+    }
+    if (it.formInstId.isEmpty) {
+      _showMsg('该点检项没有临时表记录，无需重置');
+      return;
+    }
+    _syncDebounce?.cancel();
+    setState(() {
+      _deleting = true;
+      _deleteOverlayText = '正在重置该点检项…';
+    });
+    String? fail;
+    try {
+      try {
+        await api.deleteFormData(it.formInstId);
+        // 清掉离线队列里该行尚未补传的 job，避免自动同步把已重置的数据写回临时表。
+        final store = _store;
+        if (store != null) {
+          await store.removeSync('${_taskNoController.text}|${it.seqText}');
+        }
+      } catch (e) {
+        fail = '重置失败：$e';
+        debugPrint('[Inspection] 重置点检项失败 id=${it.formInstId}: $e');
+      }
+      if (mounted) {
+        _showMsg(fail ?? '已重置为未巡检，正在重新获取数据…');
+      }
+      if (fail == null) await _loadItems();
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
+  /// 批量清理重复项：先删宜搭临时表记录，成功后才移除本地条目，避免本地/服务端不一致。
+  Future<void> _deleteItems(List<int> indices) async {
+    if (_deleting || indices.isEmpty) return;
+    final api = _api;
+    if (api == null || _offline) {
+      _showMsg('当前离线，请联网后再删除重复数据');
+      return;
+    }
+    // 取消待触发的防抖同步，避免删除后立刻把该行重新写回临时表。
+    _syncDebounce?.cancel();
+    setState(() {
+      _deleting = true;
+      _deleteOverlayText = '正在删除重复数据…';
+    });
+    final okIdx = <int>[];
+    String? fail;
+    try {
+      for (final i in indices) {
+        if (i < 0 || i >= _allItems.length) continue;
+        final it = _allItems[i];
+        // 只允许删除临时表录入记录；原始表是点检标准定义，删了会影响所有周期。
+        if (!it.fromTemp || it.formInstId.isEmpty) continue;
+        try {
+          await api.deleteFormData(it.formInstId);
+          okIdx.add(i);
+        } catch (e) {
+          fail = '删除失败：$e';
+          debugPrint('[Inspection] 删除数据失败 id=${it.formInstId}: $e');
+          break; // 网络/权限异常时停止，已删成功的条目仍会同步移除
+        }
+      }
+      if (okIdx.isNotEmpty) await _removeLocalItems(okIdx.toSet());
+      if (mounted) {
+        _showMsg(fail ?? '已删除 ${okIdx.length} 条，正在重新获取数据…');
+      }
+      // 需求2：删除成功后重新拉取服务端最新数据，避免本地与宜搭状态不一致，
+      // 也能同步其它人在这期间的改动。失败时 _loadItems 内部会回退到本地缓存。
+      if (okIdx.isNotEmpty && fail == null) await _loadItems();
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
+  /// 移除本地条目并重建按全局索引存储的录入状态，避免删一条后索引错位串数据。
+  Future<void> _removeLocalItems(Set<int> removed) async {
+    final oldLen = _allItems.length;
+    final savedResults =
+        List<String>.generate(oldLen, (i) => _results[i] ?? '');
+    final savedValues = List<String>.generate(
+        oldLen, (i) => _valueControllers[i]?.text ?? _allItems[i].value);
+    final savedRemarks = List<String>.generate(
+        oldLen, (i) => _remarkControllers[i]?.text ?? _allItems[i].remark);
+    // 删除前先记下这些行的稳定标识，用来清理离线队列里未补传的 job。
+    final removedKeys = <String>[
+      for (var i = 0; i < oldLen; i++)
+        if (removed.contains(i)) _allItems[i].seqText,
+    ];
+    for (final c in _valueControllers.values) {
+      c.dispose();
+    }
+    for (final c in _remarkControllers.values) {
+      c.dispose();
+    }
+    _results.clear();
+    _valueControllers.clear();
+    _remarkControllers.clear();
+
+    final next = <XjItem>[];
+    final newIndex = <int, int>{};
+    for (var i = 0; i < oldLen; i++) {
+      if (removed.contains(i)) continue;
+      newIndex[i] = next.length;
+      next.add(_allItems[i]);
+    }
+    _allItems = next;
+    for (final e in newIndex.entries) {
+      final oi = e.key;
+      final ni = e.value;
+      if (savedResults[oi].isNotEmpty) _results[ni] = savedResults[oi];
+      _valueControllers[ni] = TextEditingController(text: savedValues[oi]);
+      _remarkControllers[ni] = TextEditingController(text: savedRemarks[oi]);
+    }
+    await _store?.saveItems(
+        widget.contractor, widget.plan.formName, widget.plan.cycle, next);
+    // 离线队列里这些行未补传的录入 job 一并移除，避免自动同步把已删记录写回。
+    final store = _store;
+    if (store != null) {
+      final taskNo = _taskNoController.text;
+      for (final key in removedKeys) {
+        await store.removeSync('$taskNo|$key');
+      }
+    }
+    if (mounted) {
+      _applyItemFilter();
+      _refreshOfflineState();
+    }
+  }
+
   void _showMsg(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -1846,7 +2162,21 @@ class _InspectionPageState extends State<InspectionPage> {
               ),
             ),
             const SizedBox(height: 16),
-            _label('点检表'),
+            Row(
+              children: [
+                Expanded(child: _label('点检表')),
+                // 只有确实检出重复项时才显示清理入口。
+                if (_duplicateGroups().isNotEmpty)
+                  TextButton.icon(
+                    onPressed: _deleting
+                        ? null
+                        : () => unawaited(_showDuplicateDialog()),
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    label: const Text('清理重复项',
+                        style: TextStyle(fontSize: 12)),
+                  ),
+              ],
+            ),
             _buildPager(),
             const SizedBox(height: 8),
             _buildItemTable(),
@@ -1879,6 +2209,32 @@ class _InspectionPageState extends State<InspectionPage> {
         if (_submitChecking) const _SubmitCheckingOverlay(),
         // 手动「立即同步」期间盖住整页，防止重复点击并给出明确反馈。
         if (_showSyncOverlay) const _SyncingOverlay(),
+        // 删除期间盖住整页，防止重复点击；文案随单条/批量删除区分。
+        if (_deleting)
+          Positioned.fill(
+            child: AbsorbPointer(
+              absorbing: true,
+              child: ColoredBox(
+                color: Color(0x33000000),
+                child: Center(
+                  child: Card(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          CircularProgressIndicator(),
+                          SizedBox(height: 12),
+                          Text(_deleteOverlayText,
+                              style: TextStyle(fontSize: 13)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
       ],
     );
   }
@@ -2223,9 +2579,8 @@ class _InspectionPageState extends State<InspectionPage> {
     final total = _allItems.length;
     // 对齐 main.js DoAndNodo：本行选了点检结果就算已完成；
     // 历史记录用「结果/点检人/点检时间任一非空」兜底（见 XjItem.completed）。
-    final done = List.generate(total, (i) {
-      return (_results[i] ?? '').isNotEmpty || _allItems[i].completed;
-    }).where((v) => v).length;
+    // 与 _isDone / _filteredItems 共用同一口径，保证「点统计→列表」完全一致。
+    final done = _allItems.where(_isDone).length;
     final todo = total - done;
     return Container(
       width: double.infinity,
@@ -2249,26 +2604,54 @@ class _InspectionPageState extends State<InspectionPage> {
           const SizedBox(height: 6),
           // 与宜搭页面 textField_mt6neun1 的值格式一致；仅 App 内展示，
           // 状态表 textField_mt3s3un7 由宜搭审批流程走完后自行修改。
-          Text('未完成:$todo，已完成:$done',
-              style: const TextStyle(fontSize: 11, color: _kTextSub)),
+          Text(
+            _itemFilter == '全部'
+                ? '未完成:$todo，已完成:$done'
+                : '未完成:$todo，已完成:$done（当前仅显示$_itemFilter）',
+            style: const TextStyle(fontSize: 11, color: _kTextSub),
+          ),
         ],
       ),
     );
   }
 
-  Widget _itemStatTile(String label, int count, Color color) => Expanded(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('$count',
-                style: TextStyle(
-                    fontSize: 20, fontWeight: FontWeight.bold, color: color)),
-            const SizedBox(height: 2),
-            Text(label,
-                style: const TextStyle(fontSize: 12, color: _kTextSub)),
-          ],
+  /// 统计卡片可点击：巡检数=显示全部，已完成/未完成=过滤点检表。
+  Widget _itemStatTile(String label, int count, Color color) {
+    final filter = label == '巡检数' ? '全部' : label;
+    final selected = _itemFilter == filter;
+    return Expanded(
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _setItemFilter(filter),
+        child: Container(
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          padding: const EdgeInsets.symmetric(vertical: 5),
+          decoration: BoxDecoration(
+            color: selected ? color.withValues(alpha: 0.10) : Colors.transparent,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+                color: selected ? color.withValues(alpha: 0.45) : Colors.transparent),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('$count',
+                  style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.bold,
+                      color: color)),
+              const SizedBox(height: 2),
+              Text(label,
+                  style: TextStyle(
+                      fontSize: 12,
+                      color: selected ? color : _kTextSub,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.normal)),
+            ],
+          ),
         ),
-      );
+      ),
+    );
+  }
 
   Widget _itemStatDivider() => Container(
         width: 1,
@@ -2395,28 +2778,18 @@ class _InspectionPageState extends State<InspectionPage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      // 标题用功能位置（无功能位置时回退电站）。
+                      // 「点检标准详细描述」不在标题区重复展示，统一放到信息块里、
+                      // 紧跟「点检方式」下面，与宜搭 main.js 逐行字段顺序一致。
                       Text(
-                        it.description.isNotEmpty ? it.description : it.location,
+                        it.location.isNotEmpty
+                            ? it.location
+                            : yidaText(it.data['textField_wvarbz4']),
                         style: const TextStyle(
                             fontSize: 13.5,
                             fontWeight: FontWeight.w600,
                             height: 1.35),
                       ),
-                      if (it.location.isNotEmpty) ...[
-                        const SizedBox(height: 3),
-                        Row(
-                          children: [
-                            const Icon(Icons.place_outlined,
-                                size: 12, color: _kTextSub),
-                            const SizedBox(width: 3),
-                            Expanded(
-                              child: Text(it.location,
-                                  style: const TextStyle(
-                                      fontSize: 11.5, color: _kTextSub)),
-                            ),
-                          ],
-                        ),
-                      ],
                     ],
                   ),
                 ),
@@ -2434,6 +2807,20 @@ class _InspectionPageState extends State<InspectionPage> {
                             fontSize: 10,
                             color: _kDone,
                             fontWeight: FontWeight.w600)),
+                  ),
+                // 重置按钮：已录入的临时表记录可重置回未巡检；
+                // 原始表标准定义记录无临时表数据，不显示（绝不能删）。
+                if (it.fromTemp && it.formInstId.isNotEmpty)
+                  GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _deleting
+                        ? null
+                        : () => unawaited(_confirmResetOne(it)),
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 8, top: 2),
+                      child: Icon(Icons.restart_alt,
+                          size: 18, color: Colors.orange.shade600),
+                    ),
                   ),
               ],
             ),
@@ -2485,8 +2872,31 @@ class _InspectionPageState extends State<InspectionPage> {
     );
   }
 
-  /// 标准 / 系统 / 方式 信息块。
+  /// 单条点检项的标准信息块：对齐宜搭 main.js 每条数据拼接的展示内容。
+  /// 字段与顺序（序号即左侧徽章 ${idx + 1}，其余与 JS 逐行一致）：
+  /// 电站 / 系统 / 机组 / 厂房 / 功能位置 / 位置描述 / 标准参考值 /
+  /// 点检方式 / 点检标准详细描述 / 防造假旋转门。
   Widget _buildItemMeta(XjItem it) {
+    final rows = <MapEntry<String, String>>[];
+    void add(String label, dynamic raw) {
+      final v = yidaText(raw);
+      if (v.isNotEmpty) rows.add(MapEntry(label, v));
+    }
+
+    add('电站', it.data['textField_wvarbz4']);
+    add('系统', it.data['textField_zaan3gp']);
+    add('机组', it.data['textField_8rdpgw0']);
+    add('厂房', it.data['textField_d4e0mes']);
+    add('功能位置', it.data['textField_2p3w11z']);
+    add('位置描述', it.data['textField_zeilek8']);
+    add('标准参考值', it.data['textField_83qomil']);
+    add('点检方式', it.data['textField_u9y4z3n']);
+    // 兼容两种键：接口/历史数据里既可能是 textField_axcvbhn，也可能是 axcvbhn。
+    add('点检标准详细描述',
+        it.data['textField_axcvbhn'] ?? it.data['axcvbhn']);
+    add('防造假旋转门', it.data['textField_tasvv4i']);
+
+    if (rows.isEmpty) return const SizedBox.shrink();
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(10),
@@ -2497,35 +2907,32 @@ class _InspectionPageState extends State<InspectionPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (it.standard.isNotEmpty)
-            Text('标准：${it.standard}',
-                style: const TextStyle(
-                    fontSize: 12, color: Color(0xFF4E5969), height: 1.4)),
-          if (it.standard.isNotEmpty &&
-              (it.system.isNotEmpty || it.method.isNotEmpty))
-            const SizedBox(height: 6),
-          Wrap(
-            spacing: 8,
-            children: [
-              if (it.system.isNotEmpty) _metaChip('系统', it.system),
-              if (it.method.isNotEmpty) _metaChip('方式', it.method),
-            ],
-          ),
+          for (final row in rows)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 80,
+                    child: Text('${row.key}：',
+                        style: const TextStyle(
+                            fontSize: 12, color: _kTextSub)),
+                  ),
+                  Expanded(
+                    child: Text(row.value,
+                        style: const TextStyle(
+                            fontSize: 12,
+                            color: Color(0xFF4E5969),
+                            height: 1.4)),
+                  ),
+                ],
+              ),
+            ),
         ],
       ),
     );
   }
-
-  Widget _metaChip(String k, String v) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(5),
-          border: Border.all(color: _kLine),
-        ),
-        child: Text('$k：$v',
-            style: const TextStyle(fontSize: 11, color: Color(0xFF4E5969))),
-      );
 
   /// 点检人 / 工号 / 时间信息条。
   Widget _buildInspectInfo(XjItem it) {

@@ -1,13 +1,13 @@
 import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'config.dart';
 import 'home_pages.dart';
 import 'offline_store.dart';
+import 'secure_cookie_store.dart';
 import 'yida_api.dart';
 
 /// 全局导航句柄：API 层检测到登录态失效时，无 context 也能跳回登录门禁。
@@ -16,18 +16,12 @@ final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 /// 登录态失效统一处理：清票据（含 WebView Cookie）→ 回到登录界面。
 /// 不清离线缓存与待同步队列，重新登录后仍会补传本地录入的数据。
 Future<void> handleAuthExpired() async {
-  final prefs = await SharedPreferences.getInstance();
-  final csrf = prefs.getString('${AppConfig.cookieKeyPrefix}c_csrf') ??
-      prefs.getString('${AppConfig.cookieKeyPrefix}tianshu_csrf_token');
+  final store = SecureCookieStore.instance;
+  final csrf = store.get('c_csrf') ?? store.get('tianshu_csrf_token');
   // Cookie 已清空说明已处理过（多个并发请求会同时报失效），避免重复跳转。
   if (csrf == null || csrf.isEmpty) return;
-  final keys = prefs
-      .getKeys()
-      .where((k) => k.startsWith(AppConfig.cookieKeyPrefix))
-      .toList();
-  for (final k in keys) {
-    await prefs.remove(k);
-  }
+  // 同时清内存与 Keystore 加密后的持久化票据。
+  await store.clear();
   // WebView 里还留着旧票据时必须一起清，否则重新登录会立刻「再次登录成功」。
   try {
     await WebViewCookieManager().clearCookies();
@@ -48,8 +42,10 @@ Future<void> handleAuthExpired() async {
   );
 }
 
-void main() {
+void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // 必须先解密旧票据/完成明文迁移，YidaApi.init 才能同步读到 Cookie。
+  await SecureCookieStore.instance.load();
   YidaApi.onAuthExpired = handleAuthExpired;
   _startOfflineAutoSync();
   runApp(const MyApp());
@@ -107,13 +103,13 @@ class _AuthGateState extends State<AuthGate> {
     _check();
   }
 
-  Future<void> _check() async {
-    final prefs = await SharedPreferences.getInstance();
-    final csrf = prefs.getString('${AppConfig.cookieKeyPrefix}c_csrf') ??
-        prefs.getString('${AppConfig.cookieKeyPrefix}tianshu_csrf_token');
-    final main = prefs.getString('${AppConfig.cookieKeyPrefix}yida_user_cookie');
+  void _check() {
+    final store = SecureCookieStore.instance;
+    final csrf = store.get('c_csrf') ?? store.get('tianshu_csrf_token');
+    final main = store.get('yida_user_cookie');
     if (!mounted) return;
-    setState(() => _loggedIn = csrf != null && csrf.isNotEmpty && main != null && main.isNotEmpty);
+    setState(() => _loggedIn =
+        csrf != null && csrf.isNotEmpty && main != null && main.isNotEmpty);
   }
 
   void _onLoggedIn() => setState(() => _loggedIn = true);
@@ -231,7 +227,10 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
           if (mounted && _loadFailed) setState(() => _loadFailed = false);
         },
         onPageFinished: (url) {
-          debugPrint('登录页加载完成: $url');
+          // URL 的 query 里带 corpid / dtcode 免登票据，绝不打印完整 URL。
+          final u = Uri.tryParse(url);
+          final label = u == null ? 'invalid' : '${u.host}${u.path}';
+          debugPrint('登录页加载完成: $label');
           unawaited(_trySaveCookies());
         },
         onWebResourceError: (error) {
@@ -271,6 +270,22 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
   static bool _isExternalAppUrl(String lower) =>
       _externalAppSchemes.any(lower.startsWith);
 
+  /// 登录 WebView 允许导航的域名白名单（含子域）。
+  /// 业务主机 + 钉钉 SSO（login/passport）+ 阿里云/支付宝扫码登录可能的域。
+  static const List<String> _allowedHosts = [
+    'aliwork.com', // 业务主机 lixjap.aliwork.com 及宜搭其它子域
+    'dingtalk.com', // login.dingtalk.com / passport.dingtalk.com 等 SSO
+    'dingtalk.net',
+    'alibaba.com',
+    'alipay.com', // 支付宝扫码登录
+    'taobao.com',
+    'alicdn.com', // g.alicdn.com / gw.alicdn.com：宜搭 render-engine 组件依赖
+    'aliyuncs.com', // OSS 静态资源 / 附件
+    'alibaba-inc.com',
+    'aliyun.com',
+    'aliapp.org', // 登录链路出现的 .ynuf.aliapp.org（cbc Cookie）
+  ];
+
   /// 钉钉 PC 客户端会在本机 8440~8443 端口起本地服务（check_state / open_link）。
   /// 手机上无该服务，但 open_link 的 targetUrl 是真正要打开的授权确认页。
   static bool _isLocalDingtalkPort(String lower) =>
@@ -282,7 +297,8 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
     final lower = url.toLowerCase();
 
     if (_isExternalAppUrl(lower)) {
-      debugPrint('拉起外部 App: $url');
+      final u = Uri.tryParse(url);
+      debugPrint('拉起外部 App: ${u?.scheme ?? 'invalid'}');
       final ok = await _launchExternal(url);
       if (ok) {
         // 已交给钉钉：立刻盖上「登录中」蒙版，后续 SSO 回填与 Cookie 提取
@@ -303,6 +319,24 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
 
     // 其它未知自定义协议（blob:/data:/javascript: 等）WebView 无法处理，静默阻止。
     if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+      return NavigationDecision.prevent;
+    }
+
+    final u = Uri.tryParse(url);
+    final h = (u?.host ?? '').toLowerCase();
+    // 禁止明文 http（本地回环除外），主/子框架都拦。
+    if (u == null ||
+        (u.scheme == 'http' && h != '127.0.0.1' && h != 'localhost')) {
+      debugPrint('已拦截明文 http / 非法 URL 导航: $h');
+      return NavigationDecision.prevent;
+    }
+    // ⚠️ 安全收敛：只对「主框架」导航做域名白名单，防被诱导跳到任意站点。
+    // 宜搭登录页用 CDN 子框架/iframe 装载 render-engine 组件依赖
+    // （g.alicdn.com 等）；连子框架一起拦会出现「组件依赖中没有找到名为
+    // TextField 的组件」并让页面渲染不出来、登录流程卡住。
+    if (request.isMainFrame &&
+        !_allowedHosts.any((d) => h == d || h.endsWith('.$d'))) {
+      debugPrint('已拦截非白名单域名导航: $h');
       return NavigationDecision.prevent;
     }
     return NavigationDecision.navigate;
@@ -401,18 +435,29 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
     try {
       final manager = WebViewCookieManager();
       final found = <String, WebViewCookie>{};
+      // ⚠️ 安全收敛：只查询 aliwork.com 作用域，不再合并 dingtalk.com。
+      // 之前把 3 个域按 name putIfAbsent 混在一起，会把 .dingtalk.com 的登录票据
+      // 一并 POST 给业务主机（跨站票据外发），同名 Cookie 还会取到错误域的值。
+      // Android CookieManager.getCookie(url) 本身就按 url 域匹配，
+      // 传 aliwork.com 的 Uri 天然拿不到 .dingtalk.com 的票据，无需二次过滤。
+      //
+      // 🔴 不能按 WebViewCookie.domain 过滤：webview_flutter_android 4.14.1 的
+      // getCookies() 把 domain 填成了传入的 URL 字符串
+      // （如 'https://lixjap.aliwork.com/'），并非真实 Cookie 域；
+      // 按域名后缀判断会丢光所有 Cookie，导致永远停在「登录中」。
       for (final domain in [
         Uri.parse('https://${AppConfig.host}/'),
         Uri.parse('https://aliwork.com/'),
-        Uri.parse('https://dingtalk.com/'),
       ]) {
         final cookies = await manager.getCookies(domain: domain);
         for (final c in cookies) {
-          // 全量保存，不再按白名单截取：宜搭网关还校验 due / tfstk /
-          // tianshu_corp_user / tianshu_app_type 等，缺了会返回 LOGIN FAILED。
+          // 按域全量保存而非按 Cookie 名白名单：宜搭网关校验 due / tfstk /
+          // tianshu_corp_user / tianshu_app_type 等，按名截取会 LOGIN FAILED。
           found.putIfAbsent(c.name, () => c);
         }
       }
+      // 只打印数量，不打印票据值 / 名称 / 完整 URL。
+      debugPrint('[Login] aliwork.com 域 Cookie 数量=${found.length}');
       final csrf = found['c_csrf'] ?? found['tianshu_csrf_token'];
       final main = found['yida_user_cookie'];
       if (csrf == null || main == null || main.value.isEmpty) {
@@ -433,18 +478,11 @@ class _LoginPageState extends State<LoginPage> with WidgetsBindingObserver {
         });
         _startPolling(); // 盖上蒙版后重置超时计时
       }
-      final prefs = await SharedPreferences.getInstance();
-      // 先清掉上一次登录残留的旧票据，避免新旧 Cookie 混在一条请求里。
-      for (final k in prefs
-          .getKeys()
-          .where((k) => k.startsWith(AppConfig.cookieKeyPrefix))
-          .toList()) {
-        await prefs.remove(k);
-      }
-      for (final e in found.entries) {
-        await prefs.setString('${AppConfig.cookieKeyPrefix}${e.key}', e.value.value);
-      }
-      debugPrint('已保存 ${found.length} 个 Cookie：${found.keys.toList()}');
+      // 整批替换：saveAll 内部先清旧票据，再逐项加密落盘，避免新旧 Cookie 混发。
+      await SecureCookieStore.instance.saveAll(
+        found.map((k, v) => MapEntry<String, String>(k, v.value)),
+      );
+      debugPrint('[Login] 已保存 ${found.length} 个 Cookie（Keystore 加密）');
       if (!mounted) return;
       setState(() => _hint = '登录成功，正在进入巡检单…');
       await Future.delayed(const Duration(milliseconds: 400));

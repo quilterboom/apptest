@@ -2,13 +2,82 @@ package com.example.hello_login_app
 
 import android.os.Build
 import android.os.Bundle
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 class MainActivity : FlutterActivity() {
+    companion object {
+        private const val COOKIE_CHANNEL = "com.example.hello_login_app/secure_cookie"
+        private const val KEY_ALIAS = "yida_cookie_aes_key"
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        // 登录票据用 Android Keystore（AES-256-GCM）加密后才允许落盘，
+        // 密钥存在系统 keystore，不随 SharedPreferences 一起被备份/导出。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, COOKIE_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                try {
+                    when (call.method) {
+                        "encrypt" -> result.success(encryptCookie(call.arguments as String))
+                        "decrypt" -> result.success(decryptCookie(call.arguments as String))
+                        else -> result.notImplemented()
+                    }
+                } catch (e: Exception) {
+                    result.error("COOKIE_CRYPTO_ERROR", e.message, null)
+                }
+            }
+    }
+
+    private fun cookieKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null)
+        if (existing is SecretKey) return existing
+        val spec = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            .apply { init(spec) }
+            .generateKey()
+    }
+
+    /** 返回 Base64(12 字节 IV + 密文+TAG)，TAG 长度 128 bit。 */
+    private fun encryptCookie(plain: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, cookieKey())
+        val blob = cipher.iv + cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(blob, Base64.NO_WRAP)
+    }
+
+    private fun decryptCookie(data: String): String {
+        val blob = Base64.decode(data, Base64.NO_WRAP)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            cookieKey(),
+            GCMParameterSpec(128, blob.copyOfRange(0, 12))
+        )
+        return String(cipher.doFinal(blob.copyOfRange(12, blob.size)), Charsets.UTF_8)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 系统窗口不再随输入法做 resize 动画，避免厂商 ROM 每帧计算 insets。
