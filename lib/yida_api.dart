@@ -73,6 +73,20 @@ String generateYidaStyleUuid() {
   return '${hex.join().toUpperCase()}$ymd';
 }
 
+/// 状态表建行去重用（进程内）：同一行（承包商+单名+周期+起+止）只建一次。
+/// - value 是「确保该行存在并返回编号」的 Future，后台同步与录入页共用；
+/// - 避免打开计划页的后台批量同步与用户点进录入页并发重复建行。
+/// key 与 OfflineStore.kStatusNum 同构，便于与本地编号缓存对齐。
+final Map<String, Future<String>> _statusRowEnsureFutures =
+    <String, Future<String>>{};
+
+/// 状态表建行的稳定 key（与 OfflineStore.kStatusNum 同构）。
+String statusRowKey(String contractor, String formName, String cycle,
+        DateTime start, DateTime end) =>
+    '$contractor|$formName|$cycle|'
+    '${DateTime(start.year, start.month, start.day).millisecondsSinceEpoch}|'
+    '${DateTime(end.year, end.month, end.day).millisecondsSinceEpoch}';
+
 /// 状态表一条记录（未完成巡检单列表的一行）。
 class XjStatus {
   final String formInstId;
@@ -716,6 +730,9 @@ class YidaApi {
     required DateTime start,
     required DateTime end,
     String? fixedNum,
+    /// true=调用方已确认状态表无此行，跳过查询直接建行（后台批量同步用，省请求）。
+    /// 仅在与 ensureStatusRowOnce 去重配合时安全（同一行只建一次）。
+    bool knownMissing = false,
   }) async {
     final s = DateTime(start.year, start.month, start.day).millisecondsSinceEpoch;
     final e = DateTime(end.year, end.month, end.day).millisecondsSinceEpoch;
@@ -749,15 +766,26 @@ class YidaApi {
           end: end,
         );
 
-    // 先按 5 字段服务端过滤；radio/select 值格式差异可能查不到，
-    // 再降级为全量拉取 + 本地宽松匹配，尽量避免重复新增。
-    var hit = hitOf(await _fetchAllRows(AppConfig.statusFormUuid, search));
-    if (hit == null) {
-      hit = hitOf(await _fetchAllRows(AppConfig.statusFormUuid, const {}));
-    }
-    if (hit != null && hit.xjNum.isNotEmpty) {
-      debugPrint('[YidaApi] 状态表已有记录 → 复用巡检编号 ${hit.xjNum}');
-      return hit.xjNum;
+    // 后台批量同步已用内存 statusList 确认无记录，跳过查询直接建行，省请求。
+    if (!knownMissing) {
+      // 先按 5 字段服务端过滤；radio/select 值格式差异可能查不到，
+      // 再降级为全量拉取 + 本地宽松匹配，尽量避免重复新增。
+      var hit = hitOf(await _fetchAllRows(AppConfig.statusFormUuid, search));
+      if (hit == null) {
+        hit = hitOf(await _fetchAllRows(AppConfig.statusFormUuid, const {}));
+      }
+      if (hit != null) {
+        if (hit.xjNum.isNotEmpty) {
+          debugPrint('[YidaApi] 状态表已有记录 → 复用巡检编号 ${hit.xjNum}');
+          return hit.xjNum;
+        }
+        // 状态表已有记录但没有编号：绝不重复建行。
+        // 离线补建带回本地编号则复用；后台同步返回空串让上层跳过。
+        debugPrint('[YidaApi] 状态表已有记录但无编号 → 跳过建行（${hit.formInstId}）');
+        return fixedNum ?? '';
+      }
+    } else {
+      debugPrint('[YidaApi] 后台同步：已知缺失，跳过查询直接建行');
     }
 
     // 离线补建时传入本地已生成的编号，保证与临时表里录入的编号一致；
@@ -777,6 +805,99 @@ class YidaApi {
     });
     debugPrint('[YidaApi] 状态表新建「未完成」记录，巡检编号=$no');
     return no;
+  }
+
+  /// 带去重的「确保状态表行存在」：同一行只发一次建行请求。
+  /// 后台批量同步与录入页 _openInspection 共用，避免并发重复建行。
+  /// 返回巡检编号；若已有记录则复用其编号。
+  Future<String> ensureStatusRowOnce({
+    required String contractor,
+    required String formName,
+    required String cycle,
+    required DateTime start,
+    required DateTime end,
+    bool knownMissing = false,
+  }) {
+    final key = statusRowKey(contractor, formName, cycle, start, end);
+    final ongoing = _statusRowEnsureFutures[key];
+    if (ongoing != null) return ongoing;
+    final future = ensureStatusRow(
+      contractor: contractor,
+      formName: formName,
+      cycle: cycle,
+      start: start,
+      end: end,
+      knownMissing: knownMissing,
+    );
+    _statusRowEnsureFutures[key] = future;
+    // 失败时移除缓存，允许下次重试；成功时保留（编号已确定，后续直接复用）。
+    future.onError((_, __) {
+      _statusRowEnsureFutures.remove(key);
+      return '';
+    });
+    return future;
+  }
+
+  /// 打开计划页时后台批量同步：把全年计划里「状态表无记录」的行全部建行并分配编号。
+  ///
+  /// - 「是否已存在」只看 巡检单名称 + 周期 + 开始时间 + 结束时间 四个字段是否一致
+  ///   （承包商由查询范围限定），用 [statusList] 全量数据本地匹配；
+  ///   **绝不用巡检编号判断**，编号为空但四字段一致也算已存在，直接跳过。
+  /// - 命中已有记录时若带编号则回填到 row（仅用于展示/录入，不参与存在性判断）；
+  /// - 未命中才建行，走 ensureStatusRowOnce（带去重，避免与录入页并发重复建行）；
+  /// - 逐行回调 [onRowReady] 让 UI 增量更新编号（不阻塞）；
+  /// - 返回更新后的 rows（带上已确定的 xjNum）。
+  Future<List<PlanRow>> syncYearPlanStatus({
+    required String contractor,
+    required List<PlanRow> rows,
+    required List<XjStatus> statusList,
+    required Future<void> Function(PlanRow row) onRowReady,
+  }) async {
+    final out = List<PlanRow>.from(rows);
+    for (var i = 0; i < out.length; i++) {
+      final row = out[i];
+      // 是否已存在：只用 名称 + 周期 + 起止 四字段匹配状态表。
+      // 编号不参与判断——即使编号为空，只要四字段一致就算已存在，跳过建行。
+      final hit = matchStatus(
+        statusList,
+        contractor: contractor,
+        formName: row.formName,
+        cycle: row.cycle,
+        start: row.range.start,
+        end: row.range.end,
+      );
+      if (hit != null) {
+        // 状态表已有记录：跳过建行。若命中记录带编号而 row 尚无，回填供展示/录入。
+        if (hit.xjNum.isNotEmpty && row.xjNum.isEmpty) {
+          final updated = row.copyWith(
+            xjNum: hit.xjNum,
+            statusInstId: hit.formInstId,
+          );
+          out[i] = updated;
+          await onRowReady(updated);
+        }
+        continue;
+      }
+      // 四字段在状态表里确实没有 → 建行。
+      try {
+        final num = await ensureStatusRowOnce(
+          contractor: contractor,
+          formName: row.formName,
+          cycle: row.cycle,
+          start: row.range.start,
+          end: row.range.end,
+          knownMissing: false,
+        );
+        if (num.isEmpty) continue; // 兜底命中了已有记录，不写空编号
+        final updated = row.copyWith(xjNum: num);
+        out[i] = updated;
+        await onRowReady(updated);
+      } catch (e) {
+        debugPrint('[YidaApi] 后台同步状态表行失败'
+            '（${row.formName} ${row.range.display}）：$e');
+      }
+    }
+    return out;
   }
 
   /// 离线补建状态表：复用离线时本地生成的编号。

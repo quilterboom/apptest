@@ -427,6 +427,10 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
         _error = null;
         _loading = false;
       });
+      // 后台同步：把全年计划里「状态表无记录」的行补建并确定巡检编号。
+      // unawaited 不阻塞 UI；逐行回调增量更新编号，用户可立即录入。
+      // 传入 statusList：是否已存在按「名称+周期+起止」四字段判断，不用编号。
+      unawaited(_syncStatusInBackground(store, rows, statusList));
     } catch (e) {
       debugPrint('加载${widget.contractor}巡检计划失败（尝试离线缓存）：$e');
       // 断网 → 用缓存的「配置 + 状态表」本地重建计划。
@@ -452,6 +456,44 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
         });
       }
     }
+  }
+
+  /// 后台批量同步全年计划到状态表：只补建「无状态表记录」的行并确定编号。
+  /// 完全不阻塞 UI——计划页此时已渲染；编号逐行回调写回 _plans。
+  Future<void> _syncStatusInBackground(
+    OfflineStore store,
+    List<PlanRow> rows,
+    List<XjStatus> statusList,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    final api = YidaApi(prefs)..init();
+    var synced = 0;
+    await api.syncYearPlanStatus(
+      contractor: widget.contractor,
+      rows: rows,
+      statusList: statusList,
+      onRowReady: (updated) async {
+        synced++;
+        // 编号也写本地缓存，录入页 / 离线补建可复用同一编号。
+        final s = DateTime(updated.range.start.year, updated.range.start.month,
+            updated.range.start.day).millisecondsSinceEpoch;
+        final e = DateTime(updated.range.end.year, updated.range.end.month,
+            updated.range.end.day).millisecondsSinceEpoch;
+        await store.saveStatusNum(widget.contractor, updated.formName,
+            updated.cycle, s, e, updated.xjNum);
+        if (!mounted) return;
+        // 按内容匹配而非纯 index：后台同步期间若 _load 重建了 _plans，
+        // index 可能错位；formName+cycle+起止 唯一标识一行。
+        final matchIdx = _plans.indexWhere((p) =>
+            p.formName == updated.formName &&
+            p.cycle == updated.cycle &&
+            p.range.start == updated.range.start &&
+            p.range.end == updated.range.end);
+        if (matchIdx < 0) return;
+        setState(() => _plans[matchIdx] = updated);
+      },
+    );
+    debugPrint('[PlanPage] 后台同步状态表完成，补建 $synced 行');
   }
 
   List<PlanRow> get _visible {
@@ -729,13 +771,18 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
         row.range.end.day).millisecondsSinceEpoch;
     try {
       final api = YidaApi(prefs)..init();
-      final xjNum = await api.ensureStatusRow(
-        contractor: widget.contractor,
-        formName: row.formName,
-        cycle: row.cycle,
-        start: row.range.start,
-        end: row.range.end,
-      );
+      // 是否已存在记录用 statusInstId（名称+周期+起止四字段匹配状态表的结果）判断，
+      // 不用巡检编号。已有记录直接用其编号（可能为空，但绝不重复建行）；
+      // 无记录才走 ensureStatusRowOnce 建行（带去重，避免与后台同步并发重复）。
+      final xjNum = row.statusInstId.isNotEmpty
+          ? row.xjNum
+          : await api.ensureStatusRowOnce(
+              contractor: widget.contractor,
+              formName: row.formName,
+              cycle: row.cycle,
+              start: row.range.start,
+              end: row.range.end,
+            );
       await store.saveStatusNum(widget.contractor, row.formName, row.cycle,
           startTs, endTs, xjNum);
       final plan = row.copyWith(xjNum: xjNum);
@@ -872,8 +919,27 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
                         ],
                       ),
                       const SizedBox(height: 6),
-                      const Text('巡检时间',
-                          style: TextStyle(fontSize: 10, color: _kTextSub)),
+                      Row(
+                        children: [
+                          const Text('例行编号 ',
+                              style: TextStyle(
+                                  fontSize: 10, color: _kTextSub)),
+                          Expanded(
+                            child: Text(
+                              row.xjNum.isNotEmpty
+                                  ? row.xjNum
+                                  : '后台生成中…',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: 10,
+                                  color: row.xjNum.isNotEmpty
+                                      ? _kPrimary
+                                      : _kTodo),
+                            ),
+                          ),
+                        ],
+                      ),
                     ],
                   ),
                 ),
