@@ -467,13 +467,11 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     final api = YidaApi(prefs)..init();
-    var synced = 0;
     await api.syncYearPlanStatus(
       contractor: widget.contractor,
       rows: rows,
       statusList: statusList,
       onRowReady: (updated) async {
-        synced++;
         // 编号也写本地缓存，录入页 / 离线补建可复用同一编号。
         final s = DateTime(updated.range.start.year, updated.range.start.month,
             updated.range.start.day).millisecondsSinceEpoch;
@@ -492,8 +490,11 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
         if (matchIdx < 0) return;
         setState(() => _plans[matchIdx] = updated);
       },
+      onStat: (total, skipped, created) {
+        debugPrint('[PlanPage] 后台同步状态表完成：共 $total 行，'
+            '已存在跳过 $skipped，新建 $created');
+      },
     );
-    debugPrint('[PlanPage] 后台同步状态表完成，补建 $synced 行');
   }
 
   List<PlanRow> get _visible {

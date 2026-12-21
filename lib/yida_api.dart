@@ -852,8 +852,11 @@ class YidaApi {
     required List<PlanRow> rows,
     required List<XjStatus> statusList,
     required Future<void> Function(PlanRow row) onRowReady,
+    void Function(int total, int skipped, int created)? onStat,
   }) async {
     final out = List<PlanRow>.from(rows);
+    var skipped = 0;
+    var created = 0;
     for (var i = 0; i < out.length; i++) {
       final row = out[i];
       // 是否已存在：只用 名称 + 周期 + 起止 四字段匹配状态表。
@@ -867,6 +870,7 @@ class YidaApi {
         end: row.range.end,
       );
       if (hit != null) {
+        skipped++;
         // 状态表已有记录：跳过建行。若命中记录带编号而 row 尚无，回填供展示/录入。
         if (hit.xjNum.isNotEmpty && row.xjNum.isEmpty) {
           final updated = row.copyWith(
@@ -888,7 +892,11 @@ class YidaApi {
           end: row.range.end,
           knownMissing: false,
         );
-        if (num.isEmpty) continue; // 兜底命中了已有记录，不写空编号
+        if (num.isEmpty) {
+          skipped++; // 兜底命中了已有记录，不写空编号
+          continue;
+        }
+        created++;
         final updated = row.copyWith(xjNum: num);
         out[i] = updated;
         await onRowReady(updated);
@@ -897,6 +905,7 @@ class YidaApi {
             '（${row.formName} ${row.range.display}）：$e');
       }
     }
+    onStat?.call(rows.length, skipped, created);
     return out;
   }
 
