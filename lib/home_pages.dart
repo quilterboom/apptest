@@ -1178,6 +1178,8 @@ class _InspectionPageState extends State<InspectionPage> {
       if (cached != null && cached.isNotEmpty) {
         // 离线：用缓存点检项，并把本地待同步队列里已录入的结果覆盖上去，
         // 保证用户看到自己刚才录入的内容（而不是旧缓存）。
+        // 旧缓存可能是排序前保存的，这里统一按功能位置重排，保证与联网一致。
+        YidaApi.sortItemsByLocation(cached);
         _applyPendingToItems(cached);
         _fillControllers(cached);
         if (mounted) {

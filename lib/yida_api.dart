@@ -1060,6 +1060,10 @@ class YidaApi {
       if (!matched.contains(entry.key)) out.add(entry.value);
     }
 
+    // 录入页展示顺序：按「功能位置」排序，不再按原始序号。
+    // 必须在调用方填充 controller 之前定好顺序（controller 用全局索引与 item 绑定）。
+    YidaApi.sortItemsByLocation(out);
+
     final doneCount = out.where((it) => it.completed).length;
     debugPrint('[YidaApi] 合并结果 ${out.length} 条（原始 ${raw.length} + '
         '临时 ${temp.length}，已完成 $doneCount，未完成 ${out.length - doneCount}）');
@@ -1080,6 +1084,28 @@ class YidaApi {
       );
     }
     return out;
+  }
+
+  /// 录入页展示排序：按「功能位置」(textField_2p3w11z) 升序排列，不再按序号。
+  ///
+  /// - 主排序键 = it.location（功能位置）；中文按 Unicode 码点升序。
+  /// - 功能位置为空的条目排到末尾，不打断有位置的条目。
+  /// - 功能位置相同的条目保持合并前的相对顺序（稳定排序，序号仅作次要次序，
+  ///   不作为主排序依据），避免同位置条目乱跳。
+  static void sortItemsByLocation(List<XjItem> items) {
+    final indexed = items.asMap().entries.toList();
+    indexed.sort((a, b) {
+      final la = a.value.location.trim();
+      final lb = b.value.location.trim();
+      if (la.isEmpty && lb.isEmpty) return a.key.compareTo(b.key);
+      if (la.isEmpty) return 1;
+      if (lb.isEmpty) return -1;
+      final c = la.compareTo(lb);
+      return c != 0 ? c : a.key.compareTo(b.key);
+    });
+    for (var i = 0; i < indexed.length; i++) {
+      items[i] = indexed[i].value;
+    }
   }
 
   /// 完成条目信息丰富度：结果/值/备注/点检人/工号/时间/完成标志非空字符越多越完整。
