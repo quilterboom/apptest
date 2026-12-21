@@ -157,11 +157,13 @@ class XjStatus {
 /// 点检表一行（合并原始表 + 临时表后的结果）。
 class XjItem {
   final Map<String, dynamic> data;
-  final String formInstId; // 临时表记录 ID；原始表行为空
+  /// 临时表记录 ID；原始表行为空。录入成功写入临时表后可就地回写，
+  /// 以便当前页面立即拿到删除所需的 ID（无需退出重进）。
+  String formInstId;
   final String seqText; // 多行拼接的序号/位置/标准描述
   /// 是否来自临时表（已录入的巡检条目）。原始表是点检标准定义，
   /// 即使有 formInstId 也绝不能删除；只有临时表记录允许执行删除。
-  final bool fromTemp;
+  bool fromTemp;
 
   XjItem({
     required this.data,
@@ -169,6 +171,15 @@ class XjItem {
     required this.seqText,
     this.fromTemp = false,
   });
+
+  /// 录入成功写入临时表后，就地标记为临时表记录。
+  /// 这样当前页面就能立即显示重置按钮并携带真实 formInstId，
+  /// 不必等退出重进重新拉取。原始表标准定义绝不会调用此方法。
+  void markSyncedToTemp(String id) {
+    if (id.isEmpty) return;
+    formInstId = id;
+    fromTemp = true;
+  }
 
   Map<String, dynamic> toJson() => {
         'data': data,
@@ -207,6 +218,22 @@ class XjItem {
       result.isNotEmpty ||
       person.isNotEmpty ||
       inspectTime.isNotEmpty;
+
+  /// 是否携带临时表「录入痕迹」（结果/人/工号/时间/测量值/备注/完成标记）。
+  /// 原始表是点检标准定义，绝不会有这些字段，故可据此区分临时表录入记录。
+  /// 用途：即便 completed 判定因字段差异失效，只要录过数据，仍应保留
+  /// 临时表记录（含 fromTemp 与其 formInstId），否则重置按钮会消失。
+  bool get hasInputTrace =>
+      isInspected ||
+      personNo.isNotEmpty ||
+      value.isNotEmpty ||
+      remark.isNotEmpty ||
+      yidaText(data['radioField_mspsk6g5']).isNotEmpty;
+
+  /// 是否允许对该条目执行「重置」（删临时表记录）。
+  /// 必须同时有 formInstId（删除接口需要）且确属临时表录入记录；
+  /// 原始表标准定义即使带 formInstId 也绝不允许。
+  bool get canReset => formInstId.isNotEmpty && (fromTemp || hasInputTrace);
 
   /// 完成判定（对齐宜搭 DoAndNodo：radioField_mspsk6g5 有值 = 已完成）。
   /// ⚠️ 实测临时表历史数据的 radioField_mspsk6g5 全为 null，但记录里有
@@ -992,17 +1019,23 @@ class YidaApi {
   /// 规则：
   /// 1. 原始表（点检标准定义）的每一条都保留，不再用 6 字段组合键去重——
   ///    不同巡检点可能功能位置/标准相同，旧去重会把它们错误合并，导致条目变少；
-  /// 2. 临时表中「已完成」的条目：
+  /// 2. 临时表中「已完成」或「有录入痕迹」的条目：
   ///    - 匹配到原始表条目 → 用临时表条目替换（带点检结果/人/工号/时间）；
-  ///    - 原始表没有对应条目 → 也追加进结果，避免已完成记录丢失；
-  /// 3. 临时表中「未完成」的条目不覆盖原始表。
+  ///    - 原始表没有对应条目 → 也追加进结果，避免记录丢失；
+  /// 3. 临时表中既未完成、也无任何录入痕迹的空条目不覆盖原始表。
+  ///
+  /// ⚠️ 判定用 `completed || hasInputTrace`：completed 依赖 radioField_mspsk6g5
+  /// 或结果/人/时间，字段类型差异时可能误判为未完成，导致临时表记录被当成
+  /// 原始表定义丢弃、丢失 fromTemp 与 formInstId，进而使重置按钮消失。
+  /// 用 hasInputTrace 兜底（测量值/备注/工号等任一非空即录入过），确保
+  /// 已录入的记录始终以临时表身份进入合并结果。
   List<XjItem> mergeItems(List<XjItem> raw, List<XjItem> temp) {
     String keyOf(XjItem it) => duplicateKey(it);
 
-    // 临时表里已完成的条目按匹配键分组；同一个键保留信息最全的一条。
+    // 临时表里「已完成 or 有录入痕迹」的条目按匹配键分组；同一键保留信息最全的一条。
     final doneTemp = <String, XjItem>{};
     for (final it in temp) {
-      if (!it.completed) continue;
+      if (!it.completed && !it.hasInputTrace) continue;
       final k = keyOf(it);
       final prev = doneTemp[k];
       if (prev == null || _richness(it) > _richness(prev)) {
@@ -1090,7 +1123,7 @@ class YidaApi {
       'formDataJson': jsonEncode(formData),
     });
     final content = json['content'];
-    return content.toString();
+    return yidaText(content); // 归一化：null/[] → ''，正常 formInstId 原样返回
   }
 
   /// 更新一条临时表记录（对应 updatedatatozctable / updateFormData）。
@@ -1145,6 +1178,8 @@ class YidaApi {
   ///
   /// 返回 'update' / 'insert'，供 UI 提示。所有写入都走这里，保证幂等：
   /// 反复点同一行只会 update，不会重复新增。
+  /// 返回写入的临时表记录 formInstId，供调用方就地回写到本地条目，
+  /// 这样录入后当前页面即可显示重置按钮（无需退出重进）。
   Future<String> syncTempItem({
     required Map<String, dynamic> rowData,
     required String contractor,
@@ -1192,7 +1227,7 @@ class YidaApi {
     if (instId != null) {
       await updateTempItem(instId, writeFields);
       debugPrint('[YidaApi] 临时表命中 $instId → 修改（6 字段）');
-      return 'update';
+      return instId;
     }
 
     // 未命中 → 新增整行，字段清单照抄 JS 1598~1641。
@@ -1229,9 +1264,9 @@ class YidaApi {
     for (final k in pointFields) {
       full[k] = rowData[k] ?? '';
     }
-    await saveTempItem(full);
-    debugPrint('[YidaApi] 临时表未命中 → 新增整行（${full.length} 字段）');
-    return 'insert';
+    final newId = await saveTempItem(full);
+    debugPrint('[YidaApi] 临时表未命中 → 新增整行（${full.length} 字段）id=$newId');
+    return newId;
   }
 
   /// 从离线队列 job 还原参数并补传临时表。

@@ -374,13 +374,23 @@ class _PlanPageState extends State<PlanPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 提交巡检 / 发起审批成功后会通知，这里监听并强制刷新计划数据。
+    // popUntil 直接跳回 /plan 不会触发生命周期，也不会走 _openPlan 的
+    // await push 返回，必须靠这个显式信号刷新。
+    planDataVersion.addListener(_onPlanDataChanged);
     unawaited(_load());
   }
 
   @override
   void dispose() {
+    planDataVersion.removeListener(_onPlanDataChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  /// 收到数据变更通知（提交/审批成功）时重新拉取计划状态。
+  void _onPlanDataChanged() {
+    if (mounted) unawaited(_load());
   }
 
   /// 从后台 / 其它页面切回本页时强制重新拉数据，保证状态实时。
@@ -1311,52 +1321,6 @@ class _InspectionPageState extends State<InspectionPage> {
     });
   }
 
-  /// 点页码弹出输入框，几百条时可快速跳页。
-  Future<void> _jumpToPage() async {
-    final ctrl = TextEditingController(text: '$_currentPage');
-    final count = _pageCount;
-    final picked = await showDialog<int>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('跳转到页码'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          keyboardType: TextInputType.number,
-          decoration: InputDecoration(
-            hintText: '请输入 1 ~ $count 之间的页码',
-            border: const OutlineInputBorder(),
-            isDense: true,
-          ),
-          onSubmitted: (_) {
-            final v = int.tryParse(ctrl.text.trim());
-            Navigator.of(ctx).pop(v);
-          },
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final v = int.tryParse(ctrl.text.trim());
-              Navigator.of(ctx).pop(v);
-            },
-            child: const Text('跳转'),
-          ),
-        ],
-      ),
-    );
-    ctrl.dispose();
-    if (picked == null) return;
-    if (picked < 1 || picked > count) {
-      _showMsg('页码需在 1 ~ $count 之间');
-      return;
-    }
-    _gotoPage(picked);
-  }
-
   Widget _pagerIcon(IconData icon, bool enabled, VoidCallback onTap) =>
       IconButton(
         onPressed: enabled ? onTap : null,
@@ -1421,22 +1385,13 @@ class _InspectionPageState extends State<InspectionPage> {
               _pagerIcon(
                   Icons.chevron_left, page > 1, () => _gotoPage(page - 1)),
               Expanded(
-                child: InkWell(
-                  onTap: () => unawaited(_jumpToPage()),
-                  borderRadius: BorderRadius.circular(8),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Text('第 $page / $count 页',
-                            style: const TextStyle(
-                                fontSize: 12.5, color: _kPrimary)),
-                        const SizedBox(width: 3),
-                        const Icon(Icons.expand_more,
-                            size: 14, color: _kPrimary),
-                      ],
-                    ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Center(
+                    // 页码仅作展示，不再可点击跳转；翻页只用左右按钮。
+                    child: Text('第 $page / $count 页',
+                        style: const TextStyle(
+                            fontSize: 12.5, color: _kPrimary)),
                   ),
                 ),
               ),
@@ -1487,7 +1442,11 @@ class _InspectionPageState extends State<InspectionPage> {
 
   /// 把 job 的点检结果/值/备注/点检人/工号/时间回写到对应的 item.data，
   /// 让统计卡与卡片信息即时刷新（对齐 main.js 1648~1650 行）。
-  void _applyJobToItem(Map<String, dynamic> job, List<XjItem> items) {
+  void _applyJobToItem(
+    Map<String, dynamic> job,
+    List<XjItem> items, {
+    String? formInstId,
+  }) {
     final rowKey = (job['rowKey'] ?? '').toString();
     for (final it in items) {
       if (it.seqText != rowKey) continue;
@@ -1499,6 +1458,11 @@ class _InspectionPageState extends State<InspectionPage> {
       d['textField_mwkhh7p2'] = (job['userNo'] ?? '').toString();
       final t = (job['timeText'] ?? '').toString();
       if (t.isNotEmpty) d['textField_mtjgbumb'] = t;
+      // 同步成功的临时表 ID 就地写回，标记该条目来自临时表。
+      // 原始表标准定义永远不会被传入 formInstId（只有写入临时表才调用）。
+      if (formInstId != null && formInstId.isNotEmpty) {
+        it.markSyncedToTemp(formInstId);
+      }
       break;
     }
   }
@@ -1531,9 +1495,11 @@ class _InspectionPageState extends State<InspectionPage> {
     try {
       for (final job in queue) {
         try {
-          await api.syncTempItemFromJob(job);
+          final formInstId = await api.syncTempItemFromJob(job);
           await store.removeSync((job['id'] ?? '').toString());
-          _applyJobToItem(job, _allItems);
+          // 回写结果 + 临时表 formInstId：让当前页面立即显示重置按钮，
+          // 不必退出重进重新拉取。
+          _applyJobToItem(job, _allItems, formInstId: formInstId);
           ok++;
         } catch (e) {
           lastError = e.toString();
@@ -2810,7 +2776,9 @@ class _InspectionPageState extends State<InspectionPage> {
                   ),
                 // 重置按钮：已录入的临时表记录可重置回未巡检；
                 // 原始表标准定义记录无临时表数据，不显示（绝不能删）。
-                if (it.fromTemp && it.formInstId.isNotEmpty)
+                // 用 canReset（fromTemp 或带录入痕迹 + 有 formInstId）判定，
+                // 兼容 completed 字段差异导致的 fromTemp 丢失。
+                if (it.canReset)
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: _deleting

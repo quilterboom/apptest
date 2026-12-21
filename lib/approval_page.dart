@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:material_ui/material_ui.dart';
 
+import 'config.dart';
 import 'yida_api.dart';
 
 /// 主题色（与 home_pages.dart 保持一致）。
@@ -103,8 +104,9 @@ class _ApprovalPageState extends State<ApprovalPage> {
       );
       if (mounted) {
         // 审批已发起：直接回到「巡检计划」页，不再退到巡检录入页。
-        // PlanPage 的 _openPlan 在 push 返回后会 unawaited(_load()) 刷新状态，
-        // 所以回到计划页时能立刻看到该周期变为已完成。
+        // popUntil 会把录入页一起弹出，不会走 _openPlan 的 await push 返回，
+        // 也不会触发计划页的 resumed，故显式通知计划页刷新状态。
+        notifyPlanDataChanged();
         Navigator.of(context).popUntil(
           (route) => route.settings.name == '/plan' || route.isFirst,
         );

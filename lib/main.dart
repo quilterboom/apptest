@@ -148,7 +148,7 @@ class LandingPage extends StatelessWidget {
               const Icon(Icons.assignment, size: 72, color: Color(0xFF1677FF)),
               const SizedBox(height: 24),
               const Text(
-                '2026新版承包商数字化巡检单',
+                '新版承包商数字化巡检单',
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
               ),

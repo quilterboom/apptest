@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart' show ValueNotifier;
+
 /// 宜搭巡检应用常量配置。
 ///
 /// 所有后端相关标识集中在这里，方便切换环境。
@@ -177,3 +179,12 @@ class AppConfig {
   static const String uploadApiBase = 'https://$host/query';
   static const String ossSignUrl = 'https://$host/ossSign';
 }
+
+/// 巡检数据变更信号：提交巡检 / 发起审批成功后 +1，
+/// 让所有存活的 PlanPage实例重新拉取数据。
+/// 用一个全局 ValueNotifier 而不依赖路由 pop 时序，
+/// 避免 popUntil 直接跳回 /plan 时漏刷新。
+final ValueNotifier<int> planDataVersion = ValueNotifier<int>(0);
+
+/// 通知所有计划页刷新数据（提交巡检或审批成功后调用）。
+void notifyPlanDataChanged() => planDataVersion.value++;
